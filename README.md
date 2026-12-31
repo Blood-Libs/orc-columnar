@@ -153,6 +153,27 @@ let orc_file: Vec<u8> = writer.finish()?
 - **Column encryption (ORC v1.6+):** encrypted stripe/file metadata fields are skipped/preserved in wire framing; decryption is not implemented.
 - **Writer compound columns:** `OrcWriter` writes top-level `STRUCT` tables with primitive, string (`DirectV2`/`DictionaryV2`), binary, date, timestamp, and decimal columns; nested `LIST`/`MAP`/`UNION` writing is deferred to a future release (reading is supported).
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `orc-rust` 0.9.0 + `arrow` 59.0 + `bytes` 1.10.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`1183890650117867156`), ABBA interleaving, and `5×` liveness gates. Full harness and all 196 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 193-orc-columnar Benchmark Workload (Apache ORC v1 Columnar File Format Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.729 ms/call | 1.065 ms/call | **Blood 1.46× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2148 KiB | 6576 KiB | -67% |
+| **Native ELF binary** (stripped release) | 182.0 KiB | 7636.5 KiB | -98% |
+| **Release build time** (cold) | 2.0s | 63.7s | 31.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.867 ms/call | 1.657 ms/call | **Blood 1.91× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 44.9 KiB / **16.6 KiB** | 6291.8 KiB / 1140.0 KiB | -99% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 34.1 KiB / **13.5 KiB** | 3437.0 KiB / 762.6 KiB | -98% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0` (1.02s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.46× faster natively** (`0.729 ms` vs `1.065 ms`) and **Blood is 1.91× faster in WASM32** (-98% `Oz` gz), with `0 unsafe`, `caps: []`, -98% native ELF, and -67% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the Apache License, Version 2.0 (`LICENSE`). See `NOTICE.md` for upstream attributions (`datafusion-contrib/orc-rust` and the Apache ORC specification).
