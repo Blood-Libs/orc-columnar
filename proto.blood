@@ -1,0 +1,1989 @@
+/// Zero-allocation Protobuf v2/v3 wire reader/writer and complete Apache ORC
+/// (`orc_proto.proto`) metadata message codecs.
+///
+/// Supports both zero-allocation scalar/view parsing (`PostScriptView`, `StripeInfo`,
+/// `StreamDesc`, `ColumnEncoding`) for `@budget(max_heap_allocs: 0)` scanning and full
+/// owned decoding/encoding for `PostScript`, `Footer`, `Metadata`, `StripeFooter`,
+/// `ColumnStatistics`, `RowIndex`, and `BloomFilterIndex`.
+namespace orc_columnar
+
+// ---------------------------------------------------------------------------
+// Protobuf Wire Constants & Zero-Alloc Reader
+// ---------------------------------------------------------------------------
+
+pub const WIRE_VARINT: u8 = 0u8
+pub const WIRE_FIXED64: u8 = 1u8
+pub const WIRE_LEN: u8 = 2u8
+pub const WIRE_FIXED32: u8 = 5u8
+
+/// Zero-allocation protobuf wire cursor borrowing `[u8]`.
+@derive(Copy, Eq)
+pub struct ProtoReader {
+    pub data: [u8]
+    pub pos: u64
+}
+
+@inline(always)
+pub fn ProtoReader.new(data: [u8]) -> ProtoReader from { data } {
+    ProtoReader { data, pos: 0u64 }
+}
+
+@inline(always)
+pub fn ProtoReader.remaining(r: ProtoReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+@inline(always)
+pub fn ProtoReader.is_eof(r: ProtoReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Read an unsigned base-128 LEB128 varint (up to 10 bytes / 64 bits).
+@inline
+pub fn ProtoReader.read_varint_u64(mut r: ProtoReader) -> u64 fails { OrcError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let n: u64 = r.data.len()
+    loop {
+        if r.pos >= n {
+            fail .Truncated { needed: 1u64, available: 0u64 }
+        }
+        let b: u8 = r.data[r.pos]
+        r.pos += 1u64
+        if shift == 63u64 {
+            // 10th byte: only bit 0 is valid for u64 (negative i32/i64 sign-extended to 64 bits has 0x01)
+            if (b & 0xFEu8) != 0u8 {
+                fail .InvalidProtobuf
+            }
+            result = result | ((b & 1u8).to_u64() << 63u64)
+            return result
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+    }
+}
+
+/// Read the next `(field_number, wire_type)` tag, or `.None` at EOF.
+@inline
+pub fn ProtoReader.read_tag(mut r: ProtoReader) -> Option<(u32, u8)> fails { OrcError } {
+    if r.pos >= r.data.len() {
+        return .None
+    }
+    let raw: u64 = r.read_varint_u64()?
+    let wire_type: u8 = (raw & 7u64).to_u8()
+    let field_num_u64: u64 = raw >> 3u64
+    if field_num_u64 == 0u64 || field_num_u64 > std.u32.MAX.to_u64() {
+        fail .InvalidProtobuf
+    }
+    if wire_type != WIRE_VARINT && wire_type != WIRE_FIXED64 && wire_type != WIRE_LEN && wire_type != WIRE_FIXED32 {
+        fail .InvalidProtobuf
+    }
+    .Some((field_num_u64.to_u32(), wire_type))
+}
+
+@inline
+pub fn ProtoReader.read_fixed32(mut r: ProtoReader) -> u32 fails { OrcError } {
+    let rem: u64 = r.data.len() - r.pos
+    if rem < 4u64 {
+        fail .Truncated { needed: 4u64, available: rem }
+    }
+    let v: u32 = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos += 4u64
+    v
+}
+
+@inline
+pub fn ProtoReader.read_fixed64(mut r: ProtoReader) -> u64 fails { OrcError } {
+    let rem: u64 = r.data.len() - r.pos
+    if rem < 8u64 {
+        fail .Truncated { needed: 8u64, available: rem }
+    }
+    let v: u64 = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos += 8u64
+    v
+}
+
+@inline
+pub fn ProtoReader.read_f64(mut r: ProtoReader) -> f64 fails { OrcError } {
+    let bits: u64 = r.read_fixed64()?
+    std.f64.from_bits(bits)
+}
+
+/// Read a length-delimited byte slice without allocating.
+@inline
+pub fn ProtoReader.read_bytes_view(mut r: ProtoReader) -> [u8] from { r } fails { OrcError } {
+    let len: u64 = r.read_varint_u64()?
+    let rem: u64 = r.data.len() - r.pos
+    if len > rem {
+        fail .Truncated { needed: len, available: rem }
+    }
+    let start: u64 = r.pos
+    r.pos += len
+    r.data[start..r.pos]
+}
+
+/// Read a length-delimited UTF-8 string (owned).
+pub fn ProtoReader.read_str(mut r: ProtoReader) -> str fails { OrcError } {
+    let raw: [u8] = r.read_bytes_view()?
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+/// Read a length-delimited byte vector (owned).
+pub fn ProtoReader.read_bytes_vec(mut r: ProtoReader) -> Vec<u8> fails { OrcError } {
+    let raw: [u8] = r.read_bytes_view()?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Skip an unknown or unneeded field according to its wire type.
+pub fn ProtoReader.skip_field(mut r: ProtoReader, wire_type: u8) fails { OrcError } {
+    match wire_type {
+        0u8 => {
+            let _ = r.read_varint_u64()?
+        }
+        1u8 => {
+            let _ = r.read_fixed64()?
+        }
+        2u8 => {
+            let _ = r.read_bytes_view()?
+        }
+        5u8 => {
+            let _ = r.read_fixed32()?
+        }
+        _ => fail .InvalidProtobuf,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf Wire Writer Helpers
+// ---------------------------------------------------------------------------
+
+pub fn proto_write_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v: u64 = value
+    loop {
+        let low: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+    }
+}
+
+@inline(always)
+pub fn proto_write_tag(mut out: std.bytes.Bytes, field_num: u32, wire_type: u8) {
+    let key: u64 = (field_num.to_u64() << 3u64) | wire_type.to_u64()
+    proto_write_varint(mut out, key)
+}
+
+pub fn proto_write_uint64(mut out: std.bytes.Bytes, field_num: u32, value: u64) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, value)
+}
+
+pub fn proto_write_uint32(mut out: std.bytes.Bytes, field_num: u32, value: u32) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, value.to_u64())
+}
+
+pub fn proto_write_int32(mut out: std.bytes.Bytes, field_num: u32, value: i32) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, value.to_i64().to_u64())
+}
+
+pub fn proto_write_sint64(mut out: std.bytes.Bytes, field_num: u32, value: i64) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, zigzag_encode_i64(value))
+}
+
+pub fn proto_write_sint32(mut out: std.bytes.Bytes, field_num: u32, value: i32) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    proto_write_varint(mut out, zigzag_encode_i32(value).to_u64())
+}
+
+pub fn proto_write_bool(mut out: std.bytes.Bytes, field_num: u32, value: bool) {
+    proto_write_tag(mut out, field_num, WIRE_VARINT)
+    out.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+pub fn proto_write_double(mut out: std.bytes.Bytes, field_num: u32, value: f64) {
+    proto_write_tag(mut out, field_num, WIRE_FIXED64)
+    out.push_u64_le(value.to_bits())
+}
+
+pub fn proto_write_fixed64(mut out: std.bytes.Bytes, field_num: u32, value: u64) {
+    proto_write_tag(mut out, field_num, WIRE_FIXED64)
+    out.push_u64_le(value)
+}
+
+pub fn proto_write_bytes(mut out: std.bytes.Bytes, field_num: u32, payload: [u8]) {
+    proto_write_tag(mut out, field_num, WIRE_LEN)
+    proto_write_varint(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+pub fn proto_write_str(mut out: std.bytes.Bytes, field_num: u32, s: str) {
+    proto_write_tag(mut out, field_num, WIRE_LEN)
+    proto_write_varint(mut out, s.len())
+    out.push_str(s)
+}
+
+pub fn proto_write_packed_u32(mut out: std.bytes.Bytes, field_num: u32, vals: [u32]) {
+    if vals.len() == 0u64 {
+        return
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        proto_write_varint(mut tmp, vals[i].to_u64())
+        i += 1u64
+    }
+    proto_write_bytes(mut out, field_num, tmp.view_of())
+}
+
+pub fn proto_write_packed_u64(mut out: std.bytes.Bytes, field_num: u32, vals: [u64]) {
+    if vals.len() == 0u64 {
+        return
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        proto_write_varint(mut tmp, vals[i])
+        i += 1u64
+    }
+    proto_write_bytes(mut out, field_num, tmp.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// ORC Enumerations
+// ---------------------------------------------------------------------------
+
+/// `orc.proto.CompressionKind`
+@derive(Copy, Eq, Show)
+pub enum CompressionKind {
+    None
+    Zlib
+    Snappy
+    Lzo
+    Lz4
+    Zstd
+}
+
+pub fn CompressionKind.from_u64(v: u64) -> CompressionKind fails { OrcError } {
+    match v {
+        0u64 => .None,
+        1u64 => .Zlib,
+        2u64 => .Snappy,
+        3u64 => .Lzo,
+        4u64 => .Lz4,
+        5u64 => .Zstd,
+        _ => fail .InvalidEnumValue { value: v.to_i32() },
+    }
+}
+
+pub fn CompressionKind.to_u8(k: CompressionKind) -> u8 {
+    match k {
+        .None => 0u8,
+        .Zlib => 1u8,
+        .Snappy => 2u8,
+        .Lzo => 3u8,
+        .Lz4 => 4u8,
+        .Zstd => 5u8,
+    }
+}
+
+/// All 19 `orc.proto.Type.Kind` discriminants.
+@derive(Copy, Eq, Show)
+pub enum TypeKind {
+    Boolean
+    Byte
+    Short
+    Int
+    Long
+    Float
+    Double
+    String
+    Binary
+    Timestamp
+    List
+    Map
+    Struct
+    Union
+    Decimal
+    Date
+    Varchar
+    Char
+    TimestampInstant
+}
+
+pub fn TypeKind.from_u64(v: u64) -> TypeKind fails { OrcError } {
+    match v {
+        0u64 => .Boolean,
+        1u64 => .Byte,
+        2u64 => .Short,
+        3u64 => .Int,
+        4u64 => .Long,
+        5u64 => .Float,
+        6u64 => .Double,
+        7u64 => .String,
+        8u64 => .Binary,
+        9u64 => .Timestamp,
+        10u64 => .List,
+        11u64 => .Map,
+        12u64 => .Struct,
+        13u64 => .Union,
+        14u64 => .Decimal,
+        15u64 => .Date,
+        16u64 => .Varchar,
+        17u64 => .Char,
+        18u64 => .TimestampInstant,
+        _ => fail .InvalidEnumValue { value: v.to_i32() },
+    }
+}
+
+pub fn TypeKind.to_u8(k: TypeKind) -> u8 {
+    match k {
+        .Boolean => 0u8,
+        .Byte => 1u8,
+        .Short => 2u8,
+        .Int => 3u8,
+        .Long => 4u8,
+        .Float => 5u8,
+        .Double => 6u8,
+        .String => 7u8,
+        .Binary => 8u8,
+        .Timestamp => 9u8,
+        .List => 10u8,
+        .Map => 11u8,
+        .Struct => 12u8,
+        .Union => 13u8,
+        .Decimal => 14u8,
+        .Date => 15u8,
+        .Varchar => 16u8,
+        .Char => 17u8,
+        .TimestampInstant => 18u8,
+    }
+}
+
+/// `orc.proto.Stream.Kind`
+@derive(Copy, Eq, Show)
+pub enum StreamKind {
+    Present
+    Data
+    Length
+    DictionaryData
+    DictionaryCount
+    Secondary
+    RowIndex
+    BloomFilter
+    BloomFilterUtf8
+    EncryptedIndex
+    EncryptedData
+    StripeStatistics
+    FileStatistics
+}
+
+pub fn StreamKind.from_u64(v: u64) -> StreamKind fails { OrcError } {
+    match v {
+        0u64 => .Present,
+        1u64 => .Data,
+        2u64 => .Length,
+        3u64 => .DictionaryData,
+        4u64 => .DictionaryCount,
+        5u64 => .Secondary,
+        6u64 => .RowIndex,
+        7u64 => .BloomFilter,
+        8u64 => .BloomFilterUtf8,
+        9u64 => .EncryptedIndex,
+        10u64 => .EncryptedData,
+        100u64 => .StripeStatistics,
+        101u64 => .FileStatistics,
+        _ => fail .InvalidEnumValue { value: v.to_i32() },
+    }
+}
+
+pub fn StreamKind.to_u32(k: StreamKind) -> u32 {
+    match k {
+        .Present => 0u32,
+        .Data => 1u32,
+        .Length => 2u32,
+        .DictionaryData => 3u32,
+        .DictionaryCount => 4u32,
+        .Secondary => 5u32,
+        .RowIndex => 6u32,
+        .BloomFilter => 7u32,
+        .BloomFilterUtf8 => 8u32,
+        .EncryptedIndex => 9u32,
+        .EncryptedData => 10u32,
+        .StripeStatistics => 100u32,
+        .FileStatistics => 101u32,
+    }
+}
+
+/// `orc.proto.ColumnEncoding.Kind`
+@derive(Copy, Eq, Show)
+pub enum ColumnEncodingKind {
+    Direct
+    Dictionary
+    DirectV2
+    DictionaryV2
+}
+
+pub fn ColumnEncodingKind.from_u64(v: u64) -> ColumnEncodingKind fails { OrcError } {
+    match v {
+        0u64 => .Direct,
+        1u64 => .Dictionary,
+        2u64 => .DirectV2,
+        3u64 => .DictionaryV2,
+        _ => fail .InvalidEnumValue { value: v.to_i32() },
+    }
+}
+
+pub fn ColumnEncodingKind.to_u8(k: ColumnEncodingKind) -> u8 {
+    match k {
+        .Direct => 0u8,
+        .Dictionary => 1u8,
+        .DirectV2 => 2u8,
+        .DictionaryV2 => 3u8,
+    }
+}
+
+@inline(always)
+pub fn ColumnEncodingKind.is_v2(k: ColumnEncodingKind) -> bool {
+    match k {
+        .DirectV2 | .DictionaryV2 => true,
+        .Direct | .Dictionary => false,
+    }
+}
+
+@inline(always)
+pub fn ColumnEncodingKind.is_dictionary(k: ColumnEncodingKind) -> bool {
+    match k {
+        .Dictionary | .DictionaryV2 => true,
+        .Direct | .DirectV2 => false,
+    }
+}
+
+/// `orc.proto.CalendarKind`
+@derive(Copy, Eq, Show)
+pub enum CalendarKind {
+    UnknownCalendar
+    JulianGregorian
+    ProlepticGregorian
+}
+
+pub fn CalendarKind.from_u64(v: u64) -> CalendarKind fails { OrcError } {
+    match v {
+        0u64 => .UnknownCalendar,
+        1u64 => .JulianGregorian,
+        2u64 => .ProlepticGregorian,
+        _ => fail .InvalidEnumValue { value: v.to_i32() },
+    }
+}
+
+pub fn CalendarKind.to_u8(k: CalendarKind) -> u8 {
+    match k {
+        .UnknownCalendar => 0u8,
+        .JulianGregorian => 1u8,
+        .ProlepticGregorian => 2u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Core Wire Structs (@derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed `PostScript` message.
+@derive(Copy, Eq, Show)
+pub struct PostScriptView {
+    pub footer_length: u64
+    pub has_footer_length: bool
+    pub compression: CompressionKind
+    pub compression_block_size: u64
+    pub has_compression_block_size: bool
+    pub version_major: u32
+    pub version_minor: u32
+    pub version_len: u8
+    pub metadata_length: u64
+    pub has_metadata_length: bool
+    pub writer_version: u32
+    pub has_writer_version: bool
+    pub stripe_statistics_length: u64
+    pub has_magic_orc: bool
+}
+
+/// Decode `PostScript` without any heap allocations.
+pub fn decode_postscript_view(bytes: [u8]) -> PostScriptView fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let ps: PostScriptView = PostScriptView {
+        footer_length: 0u64,
+        has_footer_length: false,
+        compression: .None,
+        compression_block_size: DEFAULT_COMPRESSION_BLOCK_SIZE,
+        has_compression_block_size: false,
+        version_major: 0u32,
+        version_minor: 0u32,
+        version_len: 0u8,
+        metadata_length: 0u64,
+        has_metadata_length: false,
+        writer_version: 0u32,
+        has_writer_version: false,
+        stripe_statistics_length: 0u64,
+        has_magic_orc: false,
+    }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ps.footer_length = r.read_varint_u64()?
+                ps.has_footer_length = true
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ps.compression = CompressionKind.from_u64(r.read_varint_u64()?)?
+            }
+            3u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ps.compression_block_size = r.read_varint_u64()?
+                ps.has_compression_block_size = true
+            }
+            4u32 => {
+                if wire == WIRE_LEN {
+                    let packed: [u8] = r.read_bytes_view()?
+                    let pr: ProtoReader = ProtoReader.new(packed)
+                    while !pr.is_eof() {
+                        let v: u32 = pr.read_varint_u64()?.to_u32()
+                        if ps.version_len == 0u8 {
+                            ps.version_major = v
+                            ps.version_len = 1u8
+                        } else if ps.version_len == 1u8 {
+                            ps.version_minor = v
+                            ps.version_len = 2u8
+                        } else if ps.version_len < 255u8 {
+                            ps.version_len += 1u8
+                        }
+                    }
+                } else if wire == WIRE_VARINT {
+                    let v: u32 = r.read_varint_u64()?.to_u32()
+                    if ps.version_len == 0u8 {
+                        ps.version_major = v
+                        ps.version_len = 1u8
+                    } else if ps.version_len == 1u8 {
+                        ps.version_minor = v
+                        ps.version_len = 2u8
+                    } else if ps.version_len < 255u8 {
+                        ps.version_len += 1u8
+                    }
+                } else {
+                    fail .InvalidProtobuf
+                }
+            }
+            5u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ps.metadata_length = r.read_varint_u64()?
+                ps.has_metadata_length = true
+            }
+            6u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ps.writer_version = r.read_varint_u64()?.to_u32()
+                ps.has_writer_version = true
+            }
+            7u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ps.stripe_statistics_length = r.read_varint_u64()?
+            }
+            8000u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                let m: [u8] = r.read_bytes_view()?
+                ps.has_magic_orc = is_orc_magic(m)
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    ps
+}
+
+/// Encode `PostScriptView` into protobuf wire bytes (<= 255 bytes per ORC spec).
+pub fn encode_postscript(ps: PostScriptView, mut out: std.bytes.Bytes) fails { OrcError } {
+    let start: u64 = out.len()
+    proto_write_uint64(mut out, 1u32, ps.footer_length)
+    proto_write_uint32(mut out, 2u32, ps.compression.to_u8().to_u32())
+    if ps.has_compression_block_size {
+        proto_write_uint64(mut out, 3u32, ps.compression_block_size)
+    }
+    if ps.version_len >= 2u8 {
+        let ver: [u32; 2] = [ps.version_major, ps.version_minor]
+        proto_write_packed_u32(mut out, 4u32, ver)
+    } else if ps.version_len == 1u8 {
+        let ver: [u32; 1] = [ps.version_major]
+        proto_write_packed_u32(mut out, 4u32, ver)
+    }
+    proto_write_uint64(mut out, 5u32, ps.metadata_length)
+    if ps.has_writer_version {
+        proto_write_uint32(mut out, 6u32, ps.writer_version)
+    }
+    if ps.stripe_statistics_length > 0u64 {
+        proto_write_uint64(mut out, 7u32, ps.stripe_statistics_length)
+    }
+    // Field 8000 ("ORC") must always be last per Apache ORC specification
+    proto_write_str(mut out, 8000u32, "ORC")
+    let written: u64 = out.len() - start
+    if written > 255u64 {
+        fail .InvalidWriterInput
+    }
+}
+
+/// `orc.proto.StripeInformation` (zero-alloc `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct StripeInfo {
+    pub offset: u64
+    pub index_length: u64
+    pub data_length: u64
+    pub footer_length: u64
+    pub number_of_rows: u64
+    pub encrypt_stripe_id: u64
+}
+
+@inline(always)
+pub fn StripeInfo.footer_offset(s: StripeInfo) -> u64 fails { OrcError } {
+    let d: u64 = checked_add_u64(s.offset, s.index_length)?
+    checked_add_u64(d, s.data_length)?
+}
+
+@inline(always)
+pub fn StripeInfo.total_length(s: StripeInfo) -> u64 fails { OrcError } {
+    let a: u64 = checked_add_u64(s.index_length, s.data_length)?
+    checked_add_u64(a, s.footer_length)?
+}
+
+pub fn decode_stripe_info(bytes: [u8]) -> StripeInfo fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let info: StripeInfo = StripeInfo {
+        offset: 0u64,
+        index_length: 0u64,
+        data_length: 0u64,
+        footer_length: 0u64,
+        number_of_rows: 0u64,
+        encrypt_stripe_id: 0u64,
+    }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                info.offset = r.read_varint_u64()?
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                info.index_length = r.read_varint_u64()?
+            }
+            3u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                info.data_length = r.read_varint_u64()?
+            }
+            4u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                info.footer_length = r.read_varint_u64()?
+            }
+            5u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                info.number_of_rows = r.read_varint_u64()?
+            }
+            6u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                info.encrypt_stripe_id = r.read_varint_u64()?
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    info
+}
+
+pub fn encode_stripe_info(info: StripeInfo, mut out: std.bytes.Bytes) {
+    proto_write_uint64(mut out, 1u32, info.offset)
+    proto_write_uint64(mut out, 2u32, info.index_length)
+    proto_write_uint64(mut out, 3u32, info.data_length)
+    proto_write_uint64(mut out, 4u32, info.footer_length)
+    proto_write_uint64(mut out, 5u32, info.number_of_rows)
+    if info.encrypt_stripe_id > 0u64 {
+        proto_write_uint64(mut out, 6u32, info.encrypt_stripe_id)
+    }
+}
+
+/// `orc.proto.Stream` (zero-alloc `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct StreamDesc {
+    pub kind: StreamKind
+    pub column: u32
+    pub length: u64
+}
+
+pub fn decode_stream_desc(bytes: [u8]) -> StreamDesc fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let desc: StreamDesc = StreamDesc { kind: .Present, column: 0u32, length: 0u64 }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                desc.kind = StreamKind.from_u64(r.read_varint_u64()?)?
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                desc.column = r.read_varint_u64()?.to_u32()
+            }
+            3u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                desc.length = r.read_varint_u64()?
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    desc
+}
+
+pub fn encode_stream_desc(desc: StreamDesc, mut out: std.bytes.Bytes) {
+    proto_write_uint32(mut out, 1u32, desc.kind.to_u32())
+    proto_write_uint32(mut out, 2u32, desc.column)
+    proto_write_uint64(mut out, 3u32, desc.length)
+}
+
+/// `orc.proto.ColumnEncoding` (zero-alloc `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct ColumnEncoding {
+    pub kind: ColumnEncodingKind
+    pub dictionary_size: u32
+    pub has_dictionary_size: bool
+    pub bloom_encoding: u32
+}
+
+pub fn ColumnEncoding.direct() -> ColumnEncoding {
+    ColumnEncoding { kind: .Direct, dictionary_size: 0u32, has_dictionary_size: false, bloom_encoding: 0u32 }
+}
+
+pub fn ColumnEncoding.direct_v2() -> ColumnEncoding {
+    ColumnEncoding { kind: .DirectV2, dictionary_size: 0u32, has_dictionary_size: false, bloom_encoding: 0u32 }
+}
+
+pub fn ColumnEncoding.dictionary_v2(size: u32) -> ColumnEncoding {
+    ColumnEncoding { kind: .DictionaryV2, dictionary_size: size, has_dictionary_size: true, bloom_encoding: 0u32 }
+}
+
+pub fn decode_column_encoding(bytes: [u8]) -> ColumnEncoding fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let enc: ColumnEncoding = ColumnEncoding.direct()
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                enc.kind = ColumnEncodingKind.from_u64(r.read_varint_u64()?)?
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                enc.dictionary_size = r.read_varint_u64()?.to_u32()
+                enc.has_dictionary_size = true
+            }
+            3u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                enc.bloom_encoding = r.read_varint_u64()?.to_u32()
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    enc
+}
+
+pub fn encode_column_encoding(enc: ColumnEncoding, mut out: std.bytes.Bytes) {
+    proto_write_uint32(mut out, 1u32, enc.kind.to_u8().to_u32())
+    if enc.has_dictionary_size {
+        proto_write_uint32(mut out, 2u32, enc.dictionary_size)
+    }
+    if enc.bloom_encoding > 0u32 {
+        proto_write_uint32(mut out, 3u32, enc.bloom_encoding)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Column Statistics Structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct IntegerStatistics {
+    pub minimum: Option<i64>
+    pub maximum: Option<i64>
+    pub sum: Option<i64>
+}
+
+pub fn decode_int_stats(bytes: [u8]) -> IntegerStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: IntegerStatistics = IntegerStatistics { minimum: .None, maximum: .None, sum: .None }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.minimum = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.maximum = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            3u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.sum = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_int_stats(st: IntegerStatistics, mut out: std.bytes.Bytes) {
+    if st.minimum is .Some(v) {
+        proto_write_sint64(mut out, 1u32, v)
+    }
+    if st.maximum is .Some(v) {
+        proto_write_sint64(mut out, 2u32, v)
+    }
+    if st.sum is .Some(v) {
+        proto_write_sint64(mut out, 3u32, v)
+    }
+}
+
+@derive(Copy, Show)
+pub struct DoubleStatistics {
+    pub minimum: Option<f64>
+    pub maximum: Option<f64>
+    pub sum: Option<f64>
+}
+
+pub fn decode_double_stats(bytes: [u8]) -> DoubleStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: DoubleStatistics = DoubleStatistics { minimum: .None, maximum: .None, sum: .None }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_FIXED64 { fail .InvalidProtobuf }
+                st.minimum = .Some(r.read_f64()?)
+            }
+            2u32 => {
+                if wire != WIRE_FIXED64 { fail .InvalidProtobuf }
+                st.maximum = .Some(r.read_f64()?)
+            }
+            3u32 => {
+                if wire != WIRE_FIXED64 { fail .InvalidProtobuf }
+                st.sum = .Some(r.read_f64()?)
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_double_stats(st: DoubleStatistics, mut out: std.bytes.Bytes) {
+    if st.minimum is .Some(v) {
+        proto_write_double(mut out, 1u32, v)
+    }
+    if st.maximum is .Some(v) {
+        proto_write_double(mut out, 2u32, v)
+    }
+    if st.sum is .Some(v) {
+        proto_write_double(mut out, 3u32, v)
+    }
+}
+
+pub struct StringStatistics {
+    pub minimum: Option<str>
+    pub maximum: Option<str>
+    pub sum: Option<i64>
+    pub lower_bound: Option<str>
+    pub upper_bound: Option<str>
+}
+
+pub fn decode_string_stats(bytes: [u8]) -> StringStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: StringStatistics = StringStatistics {
+        minimum: .None,
+        maximum: .None,
+        sum: .None,
+        lower_bound: .None,
+        upper_bound: .None,
+    }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.minimum = .Some(r.read_str()?)
+            }
+            2u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.maximum = .Some(r.read_str()?)
+            }
+            3u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.sum = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            4u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.lower_bound = .Some(r.read_str()?)
+            }
+            5u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.upper_bound = .Some(r.read_str()?)
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_string_stats(st: StringStatistics, mut out: std.bytes.Bytes) {
+    if st.minimum is .Some(v) {
+        proto_write_str(mut out, 1u32, v)
+    }
+    if st.maximum is .Some(v) {
+        proto_write_str(mut out, 2u32, v)
+    }
+    if st.sum is .Some(v) {
+        proto_write_sint64(mut out, 3u32, v)
+    }
+    if st.lower_bound is .Some(v) {
+        proto_write_str(mut out, 4u32, v)
+    }
+    if st.upper_bound is .Some(v) {
+        proto_write_str(mut out, 5u32, v)
+    }
+}
+
+pub struct BucketStatistics {
+    pub count: Vec<u64>
+}
+
+pub fn decode_bucket_stats(bytes: [u8]) -> BucketStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let counts: Vec<u64> = Vec.new()
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire == WIRE_LEN {
+                    let packed: [u8] = r.read_bytes_view()?
+                    let pr: ProtoReader = ProtoReader.new(packed)
+                    while !pr.is_eof() {
+                        counts.push(pr.read_varint_u64()?)
+                    }
+                } else if wire == WIRE_VARINT {
+                    counts.push(r.read_varint_u64()?)
+                } else {
+                    fail .InvalidProtobuf
+                }
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    BucketStatistics { count: move counts }
+}
+
+pub fn encode_bucket_stats(st: BucketStatistics, mut out: std.bytes.Bytes) {
+    proto_write_packed_u64(mut out, 1u32, st.count.view_of())
+}
+
+pub struct DecimalStatistics {
+    pub minimum: Option<str>
+    pub maximum: Option<str>
+    pub sum: Option<str>
+}
+
+pub fn decode_decimal_stats(bytes: [u8]) -> DecimalStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: DecimalStatistics = DecimalStatistics { minimum: .None, maximum: .None, sum: .None }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.minimum = .Some(r.read_str()?)
+            }
+            2u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.maximum = .Some(r.read_str()?)
+            }
+            3u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.sum = .Some(r.read_str()?)
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_decimal_stats(st: DecimalStatistics, mut out: std.bytes.Bytes) {
+    if st.minimum is .Some(v) {
+        proto_write_str(mut out, 1u32, v)
+    }
+    if st.maximum is .Some(v) {
+        proto_write_str(mut out, 2u32, v)
+    }
+    if st.sum is .Some(v) {
+        proto_write_str(mut out, 3u32, v)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DateStatistics {
+    pub minimum: Option<i32>
+    pub maximum: Option<i32>
+}
+
+pub fn decode_date_stats(bytes: [u8]) -> DateStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: DateStatistics = DateStatistics { minimum: .None, maximum: .None }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.minimum = .Some(zigzag_decode_u32(r.read_varint_u64()?.to_u32()))
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.maximum = .Some(zigzag_decode_u32(r.read_varint_u64()?.to_u32()))
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_date_stats(st: DateStatistics, mut out: std.bytes.Bytes) {
+    if st.minimum is .Some(v) {
+        proto_write_sint32(mut out, 1u32, v)
+    }
+    if st.maximum is .Some(v) {
+        proto_write_sint32(mut out, 2u32, v)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BinaryStatistics {
+    pub sum: Option<i64>
+}
+
+pub fn decode_binary_stats(bytes: [u8]) -> BinaryStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: BinaryStatistics = BinaryStatistics { sum: .None }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.sum = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_binary_stats(st: BinaryStatistics, mut out: std.bytes.Bytes) {
+    if st.sum is .Some(v) {
+        proto_write_sint64(mut out, 1u32, v)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimestampStatistics {
+    pub minimum: Option<i64>
+    pub maximum: Option<i64>
+    pub minimum_utc: Option<i64>
+    pub maximum_utc: Option<i64>
+    pub minimum_nanos: Option<i32>
+    pub maximum_nanos: Option<i32>
+}
+
+pub fn decode_timestamp_stats(bytes: [u8]) -> TimestampStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: TimestampStatistics = TimestampStatistics {
+        minimum: .None,
+        maximum: .None,
+        minimum_utc: .None,
+        maximum_utc: .None,
+        minimum_nanos: .None,
+        maximum_nanos: .None,
+    }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.minimum = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.maximum = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            3u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.minimum_utc = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            4u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.maximum_utc = .Some(zigzag_decode_u64(r.read_varint_u64()?))
+            }
+            5u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.minimum_nanos = .Some(r.read_varint_u64()?.to_i32())
+            }
+            6u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.maximum_nanos = .Some(r.read_varint_u64()?.to_i32())
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_timestamp_stats(st: TimestampStatistics, mut out: std.bytes.Bytes) {
+    if st.minimum is .Some(v) {
+        proto_write_sint64(mut out, 1u32, v)
+    }
+    if st.maximum is .Some(v) {
+        proto_write_sint64(mut out, 2u32, v)
+    }
+    if st.minimum_utc is .Some(v) {
+        proto_write_sint64(mut out, 3u32, v)
+    }
+    if st.maximum_utc is .Some(v) {
+        proto_write_sint64(mut out, 4u32, v)
+    }
+    if st.minimum_nanos is .Some(v) {
+        proto_write_int32(mut out, 5u32, v)
+    }
+    if st.maximum_nanos is .Some(v) {
+        proto_write_int32(mut out, 6u32, v)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CollectionStatistics {
+    pub min_children: Option<u64>
+    pub max_children: Option<u64>
+    pub total_children: Option<u64>
+}
+
+pub fn decode_collection_stats(bytes: [u8]) -> CollectionStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: CollectionStatistics = CollectionStatistics {
+        min_children: .None,
+        max_children: .None,
+        total_children: .None,
+    }
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.min_children = .Some(r.read_varint_u64()?)
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.max_children = .Some(r.read_varint_u64()?)
+            }
+            3u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.total_children = .Some(r.read_varint_u64()?)
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_collection_stats(st: CollectionStatistics, mut out: std.bytes.Bytes) {
+    if st.min_children is .Some(v) {
+        proto_write_uint64(mut out, 1u32, v)
+    }
+    if st.max_children is .Some(v) {
+        proto_write_uint64(mut out, 2u32, v)
+    }
+    if st.total_children is .Some(v) {
+        proto_write_uint64(mut out, 3u32, v)
+    }
+}
+
+/// `orc.proto.ColumnStatistics`
+pub struct ColumnStatistics {
+    pub number_of_values: u64
+    pub int_statistics: Option<IntegerStatistics>
+    pub double_statistics: Option<DoubleStatistics>
+    pub string_statistics: Option<StringStatistics>
+    pub bucket_statistics: Option<BucketStatistics>
+    pub decimal_statistics: Option<DecimalStatistics>
+    pub date_statistics: Option<DateStatistics>
+    pub binary_statistics: Option<BinaryStatistics>
+    pub timestamp_statistics: Option<TimestampStatistics>
+    pub has_null: bool
+    pub bytes_on_disk: Option<u64>
+    pub collection_statistics: Option<CollectionStatistics>
+}
+
+pub fn ColumnStatistics.empty(number_of_values: u64, has_null: bool) -> ColumnStatistics {
+    ColumnStatistics {
+        number_of_values,
+        int_statistics: .None,
+        double_statistics: .None,
+        string_statistics: .None,
+        bucket_statistics: .None,
+        decimal_statistics: .None,
+        date_statistics: .None,
+        binary_statistics: .None,
+        timestamp_statistics: .None,
+        has_null,
+        bytes_on_disk: .None,
+        collection_statistics: .None,
+    }
+}
+
+pub fn decode_column_statistics(bytes: [u8]) -> ColumnStatistics fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let st: ColumnStatistics = ColumnStatistics.empty(0u64, false)
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.number_of_values = r.read_varint_u64()?
+            }
+            2u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.int_statistics = .Some(decode_int_stats(r.read_bytes_view()?)?)
+            }
+            3u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.double_statistics = .Some(decode_double_stats(r.read_bytes_view()?)?)
+            }
+            4u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.string_statistics = .Some(decode_string_stats(r.read_bytes_view()?)?)
+            }
+            5u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.bucket_statistics = .Some(decode_bucket_stats(r.read_bytes_view()?)?)
+            }
+            6u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.decimal_statistics = .Some(decode_decimal_stats(r.read_bytes_view()?)?)
+            }
+            7u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.date_statistics = .Some(decode_date_stats(r.read_bytes_view()?)?)
+            }
+            8u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.binary_statistics = .Some(decode_binary_stats(r.read_bytes_view()?)?)
+            }
+            9u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.timestamp_statistics = .Some(decode_timestamp_stats(r.read_bytes_view()?)?)
+            }
+            10u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.has_null = r.read_varint_u64()? != 0u64
+            }
+            11u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                st.bytes_on_disk = .Some(r.read_varint_u64()?)
+            }
+            12u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                st.collection_statistics = .Some(decode_collection_stats(r.read_bytes_view()?)?)
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    st
+}
+
+pub fn encode_column_statistics(st: ColumnStatistics, mut out: std.bytes.Bytes) {
+    proto_write_uint64(mut out, 1u32, st.number_of_values)
+    if st.int_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_int_stats(v, mut tmp)
+        proto_write_bytes(mut out, 2u32, tmp.view_of())
+    }
+    if st.double_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_double_stats(v, mut tmp)
+        proto_write_bytes(mut out, 3u32, tmp.view_of())
+    }
+    if st.string_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_string_stats(v, mut tmp)
+        proto_write_bytes(mut out, 4u32, tmp.view_of())
+    }
+    if st.bucket_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_bucket_stats(v, mut tmp)
+        proto_write_bytes(mut out, 5u32, tmp.view_of())
+    }
+    if st.decimal_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_decimal_stats(v, mut tmp)
+        proto_write_bytes(mut out, 6u32, tmp.view_of())
+    }
+    if st.date_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_date_stats(v, mut tmp)
+        proto_write_bytes(mut out, 7u32, tmp.view_of())
+    }
+    if st.binary_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_binary_stats(v, mut tmp)
+        proto_write_bytes(mut out, 8u32, tmp.view_of())
+    }
+    if st.timestamp_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_timestamp_stats(v, mut tmp)
+        proto_write_bytes(mut out, 9u32, tmp.view_of())
+    }
+    proto_write_bool(mut out, 10u32, st.has_null)
+    if st.bytes_on_disk is .Some(v) {
+        proto_write_uint64(mut out, 11u32, v)
+    }
+    if st.collection_statistics is .Some(v) {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_collection_stats(v, mut tmp)
+        proto_write_bytes(mut out, 12u32, tmp.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema Types, Metadata, Footer, StripeFooter, RowIndex, BloomFilter
+// ---------------------------------------------------------------------------
+
+pub struct StringPair {
+    pub key: str
+    pub value: str
+}
+
+/// `orc.proto.Type`
+pub struct OrcType {
+    pub kind: TypeKind
+    pub subtypes: Vec<u32>
+    pub field_names: Vec<str>
+    pub maximum_length: Option<u32>
+    pub precision: Option<u32>
+    pub scale: Option<u32>
+    pub attributes: Vec<StringPair>
+}
+
+pub fn OrcType.primitive(kind: TypeKind) -> OrcType {
+    OrcType {
+        kind,
+        subtypes: Vec.new(),
+        field_names: Vec.new(),
+        maximum_length: .None,
+        precision: .None,
+        scale: .None,
+        attributes: Vec.new(),
+    }
+}
+
+pub fn decode_orc_type(bytes: [u8]) -> OrcType fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let ty: OrcType = OrcType.primitive(.Boolean)
+    let has_kind: bool = false
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ty.kind = TypeKind.from_u64(r.read_varint_u64()?)?
+                has_kind = true
+            }
+            2u32 => {
+                if wire == WIRE_LEN {
+                    let packed: [u8] = r.read_bytes_view()?
+                    let pr: ProtoReader = ProtoReader.new(packed)
+                    while !pr.is_eof() {
+                        ty.subtypes.push(pr.read_varint_u64()?.to_u32())
+                    }
+                } else if wire == WIRE_VARINT {
+                    ty.subtypes.push(r.read_varint_u64()?.to_u32())
+                } else {
+                    fail .InvalidProtobuf
+                }
+            }
+            3u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                ty.field_names.push(r.read_str()?)
+            }
+            4u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ty.maximum_length = .Some(r.read_varint_u64()?.to_u32())
+            }
+            5u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ty.precision = .Some(r.read_varint_u64()?.to_u32())
+            }
+            6u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                ty.scale = .Some(r.read_varint_u64()?.to_u32())
+            }
+            7u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                let pair_bytes: [u8] = r.read_bytes_view()?
+                let pr: ProtoReader = ProtoReader.new(pair_bytes)
+                let k: str = ""
+                let v: str = ""
+                loop {
+                    let .Some((pt, pw)) = pr.read_tag()? else { break }
+                    match pt {
+                        1u32 => {
+                            if pw != WIRE_LEN { fail .InvalidProtobuf }
+                            k = pr.read_str()?
+                        }
+                        2u32 => {
+                            if pw != WIRE_LEN { fail .InvalidProtobuf }
+                            v = pr.read_str()?
+                        }
+                        _ => pr.skip_field(pw)?,
+                    }
+                }
+                ty.attributes.push(StringPair { key: move k, value: move v })
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    if !has_kind {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+    ty
+}
+
+pub fn encode_orc_type(ty: OrcType, mut out: std.bytes.Bytes) {
+    proto_write_uint32(mut out, 1u32, ty.kind.to_u8().to_u32())
+    if !ty.subtypes.is_empty() {
+        proto_write_packed_u32(mut out, 2u32, ty.subtypes.view_of())
+    }
+    let i: u64 = 0u64
+    while i < ty.field_names.len() {
+        if ty.field_names.get_view(i) is .Some(name) {
+            proto_write_str(mut out, 3u32, name.clone())
+        }
+        i += 1u64
+    }
+    if ty.maximum_length is .Some(v) {
+        proto_write_uint32(mut out, 4u32, v)
+    }
+    if ty.precision is .Some(v) {
+        proto_write_uint32(mut out, 5u32, v)
+    }
+    if ty.scale is .Some(v) {
+        proto_write_uint32(mut out, 6u32, v)
+    }
+    let j: u64 = 0u64
+    while j < ty.attributes.len() {
+        if ty.attributes.get_view(j) is .Some(pair) {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            proto_write_str(mut tmp, 1u32, pair.key.clone())
+            proto_write_str(mut tmp, 2u32, pair.value.clone())
+            proto_write_bytes(mut out, 7u32, tmp.view_of())
+        }
+        j += 1u64
+    }
+}
+
+/// `orc.proto.UserMetadataItem`
+pub struct UserMetadataItem {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+pub fn decode_user_metadata_item(bytes: [u8]) -> UserMetadataItem fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let name: str = ""
+    let value: Vec<u8> = Vec.new()
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                name = r.read_str()?
+            }
+            2u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                value = r.read_bytes_vec()?
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    UserMetadataItem { name: move name, value: move value }
+}
+
+pub fn encode_user_metadata_item(item: UserMetadataItem, mut out: std.bytes.Bytes) {
+    proto_write_str(mut out, 1u32, item.name)
+    proto_write_bytes(mut out, 2u32, item.value.view_of())
+}
+
+/// `orc.proto.StripeStatistics`
+pub struct StripeStatistics {
+    pub col_stats: Vec<ColumnStatistics>
+}
+
+/// `orc.proto.Metadata`
+pub struct OrcMetadata {
+    pub stripe_stats: Vec<StripeStatistics>
+}
+
+pub fn decode_metadata(bytes: [u8], limits: OrcLimits) -> OrcMetadata fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let stripe_stats: Vec<StripeStatistics> = Vec.new()
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                if stripe_stats.len() >= limits.max_stripes {
+                    fail .LimitExceeded { limit: limits.max_stripes, actual: stripe_stats.len() + 1u64 }
+                }
+                let ss_bytes: [u8] = r.read_bytes_view()?
+                let sr: ProtoReader = ProtoReader.new(ss_bytes)
+                let col_stats: Vec<ColumnStatistics> = Vec.new()
+                loop {
+                    let .Some((ct, cw)) = sr.read_tag()? else { break }
+                    match ct {
+                        1u32 => {
+                            if cw != WIRE_LEN { fail .InvalidProtobuf }
+                            if col_stats.len() >= limits.max_columns {
+                                fail .LimitExceeded { limit: limits.max_columns, actual: col_stats.len() + 1u64 }
+                            }
+                            col_stats.push(decode_column_statistics(sr.read_bytes_view()?)?)
+                        }
+                        _ => sr.skip_field(cw)?,
+                    }
+                }
+                stripe_stats.push(StripeStatistics { col_stats: move col_stats })
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    OrcMetadata { stripe_stats: move stripe_stats }
+}
+
+pub fn encode_metadata(meta: OrcMetadata, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < meta.stripe_stats.len() {
+        if meta.stripe_stats.get_view(i) is .Some(ss) {
+            let ss_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let j: u64 = 0u64
+            while j < ss.col_stats.len() {
+                if ss.col_stats.get_view(j) is .Some(cs) {
+                    let cs_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                    encode_column_statistics(cs, mut cs_buf)
+                    proto_write_bytes(mut ss_buf, 1u32, cs_buf.view_of())
+                }
+                j += 1u64
+            }
+            proto_write_bytes(mut out, 1u32, ss_buf.view_of())
+        }
+        i += 1u64
+    }
+}
+
+/// `orc.proto.Footer`
+pub struct Footer {
+    pub header_length: u64
+    pub content_length: u64
+    pub stripes: Vec<StripeInfo>
+    pub types: Vec<OrcType>
+    pub metadata: Vec<UserMetadataItem>
+    pub number_of_rows: u64
+    pub statistics: Vec<ColumnStatistics>
+    pub row_index_stride: Option<u32>
+    pub writer: Option<u32>
+    pub calendar: CalendarKind
+    pub software_version: Option<str>
+}
+
+pub fn decode_footer(bytes: [u8], limits: OrcLimits) -> Footer fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let header_length: u64 = 0u64
+    let content_length: u64 = 0u64
+    let stripes: Vec<StripeInfo> = Vec.new()
+    let types: Vec<OrcType> = Vec.new()
+    let metadata: Vec<UserMetadataItem> = Vec.new()
+    let number_of_rows: u64 = 0u64
+    let statistics: Vec<ColumnStatistics> = Vec.new()
+    let row_index_stride: Option<u32> = .None
+    let writer: Option<u32> = .None
+    let calendar: CalendarKind = .UnknownCalendar
+    let software_version: Option<str> = .None
+
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                header_length = r.read_varint_u64()?
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                content_length = r.read_varint_u64()?
+            }
+            3u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                if stripes.len() >= limits.max_stripes {
+                    fail .LimitExceeded { limit: limits.max_stripes, actual: stripes.len() + 1u64 }
+                }
+                let s: StripeInfo = decode_stripe_info(r.read_bytes_view()?)?
+                if s.number_of_rows > limits.max_rows_per_stripe {
+                    fail .LimitExceeded { limit: limits.max_rows_per_stripe, actual: s.number_of_rows }
+                }
+                stripes.push(s)
+            }
+            4u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                if types.len() >= limits.max_columns {
+                    fail .LimitExceeded { limit: limits.max_columns, actual: types.len() + 1u64 }
+                }
+                types.push(decode_orc_type(r.read_bytes_view()?)?)
+            }
+            5u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                metadata.push(decode_user_metadata_item(r.read_bytes_view()?)?)
+            }
+            6u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                number_of_rows = r.read_varint_u64()?
+            }
+            7u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                if statistics.len() >= limits.max_columns {
+                    fail .LimitExceeded { limit: limits.max_columns, actual: statistics.len() + 1u64 }
+                }
+                statistics.push(decode_column_statistics(r.read_bytes_view()?)?)
+            }
+            8u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                row_index_stride = .Some(r.read_varint_u64()?.to_u32())
+            }
+            9u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                writer = .Some(r.read_varint_u64()?.to_u32())
+            }
+            11u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                calendar = CalendarKind.from_u64(r.read_varint_u64()?)?
+            }
+            12u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                software_version = .Some(r.read_str()?)
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+
+    Footer {
+        header_length,
+        content_length,
+        stripes: move stripes,
+        types: move types,
+        metadata: move metadata,
+        number_of_rows,
+        statistics: move statistics,
+        row_index_stride,
+        writer,
+        calendar,
+        software_version: move software_version,
+    }
+}
+
+pub fn encode_footer(footer: Footer, mut out: std.bytes.Bytes) {
+    proto_write_uint64(mut out, 1u32, footer.header_length)
+    proto_write_uint64(mut out, 2u32, footer.content_length)
+    let i: u64 = 0u64
+    while i < footer.stripes.len() {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_stripe_info(footer.stripes[i], mut tmp)
+        proto_write_bytes(mut out, 3u32, tmp.view_of())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < footer.types.len() {
+        if footer.types.get_view(j) is .Some(ty) {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_orc_type(ty, mut tmp)
+            proto_write_bytes(mut out, 4u32, tmp.view_of())
+        }
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < footer.metadata.len() {
+        if footer.metadata.get_view(k) is .Some(item) {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_user_metadata_item(item, mut tmp)
+            proto_write_bytes(mut out, 5u32, tmp.view_of())
+        }
+        k += 1u64
+    }
+    proto_write_uint64(mut out, 6u32, footer.number_of_rows)
+    let m: u64 = 0u64
+    while m < footer.statistics.len() {
+        if footer.statistics.get_view(m) is .Some(cs) {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_column_statistics(cs, mut tmp)
+            proto_write_bytes(mut out, 7u32, tmp.view_of())
+        }
+        m += 1u64
+    }
+    if footer.row_index_stride is .Some(v) {
+        proto_write_uint32(mut out, 8u32, v)
+    }
+    if footer.writer is .Some(v) {
+        proto_write_uint32(mut out, 9u32, v)
+    }
+    if footer.calendar != .UnknownCalendar {
+        proto_write_uint32(mut out, 11u32, footer.calendar.to_u8().to_u32())
+    }
+    if footer.software_version is .Some(sv) {
+        proto_write_str(mut out, 12u32, sv)
+    }
+}
+
+/// `orc.proto.StripeFooter`
+pub struct StripeFooter {
+    pub streams: Vec<StreamDesc>
+    pub columns: Vec<ColumnEncoding>
+    pub writer_timezone: Option<str>
+}
+
+pub fn decode_stripe_footer(bytes: [u8], limits: OrcLimits) -> StripeFooter fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let streams: Vec<StreamDesc> = Vec.new()
+    let columns: Vec<ColumnEncoding> = Vec.new()
+    let writer_timezone: Option<str> = .None
+    let max_streams: u64 = checked_mul_u64(limits.max_columns, 16u64)?
+
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                if streams.len() >= max_streams {
+                    fail .LimitExceeded { limit: max_streams, actual: streams.len() + 1u64 }
+                }
+                streams.push(decode_stream_desc(r.read_bytes_view()?)?)
+            }
+            2u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                if columns.len() >= limits.max_columns {
+                    fail .LimitExceeded { limit: limits.max_columns, actual: columns.len() + 1u64 }
+                }
+                columns.push(decode_column_encoding(r.read_bytes_view()?)?)
+            }
+            3u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                writer_timezone = .Some(r.read_str()?)
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    StripeFooter {
+        streams: move streams,
+        columns: move columns,
+        writer_timezone: move writer_timezone,
+    }
+}
+
+pub fn encode_stripe_footer(sf: StripeFooter, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < sf.streams.len() {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_stream_desc(sf.streams[i], mut tmp)
+        proto_write_bytes(mut out, 1u32, tmp.view_of())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < sf.columns.len() {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_column_encoding(sf.columns[j], mut tmp)
+        proto_write_bytes(mut out, 2u32, tmp.view_of())
+        j += 1u64
+    }
+    if sf.writer_timezone is .Some(tz) {
+        proto_write_str(mut out, 3u32, tz)
+    }
+}
+
+/// `orc.proto.RowIndexEntry`
+pub struct RowIndexEntry {
+    pub positions: Vec<u64>
+    pub statistics: Option<ColumnStatistics>
+}
+
+/// `orc.proto.RowIndex`
+pub struct RowIndex {
+    pub entries: Vec<RowIndexEntry>
+}
+
+pub fn decode_row_index(bytes: [u8]) -> RowIndex fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let entries: Vec<RowIndexEntry> = Vec.new()
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                let eb: [u8] = r.read_bytes_view()?
+                let er: ProtoReader = ProtoReader.new(eb)
+                let positions: Vec<u64> = Vec.new()
+                let stats: Option<ColumnStatistics> = .None
+                loop {
+                    let .Some((et, ew)) = er.read_tag()? else { break }
+                    match et {
+                        1u32 => {
+                            if ew == WIRE_LEN {
+                                let packed: [u8] = er.read_bytes_view()?
+                                let pr: ProtoReader = ProtoReader.new(packed)
+                                while !pr.is_eof() {
+                                    positions.push(pr.read_varint_u64()?)
+                                }
+                            } else if ew == WIRE_VARINT {
+                                positions.push(er.read_varint_u64()?)
+                            } else {
+                                fail .InvalidProtobuf
+                            }
+                        }
+                        2u32 => {
+                            if ew != WIRE_LEN { fail .InvalidProtobuf }
+                            stats = .Some(decode_column_statistics(er.read_bytes_view()?)?)
+                        }
+                        _ => er.skip_field(ew)?,
+                    }
+                }
+                entries.push(RowIndexEntry { positions: move positions, statistics: move stats })
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    RowIndex { entries: move entries }
+}
+
+pub fn encode_row_index(ri: RowIndex, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < ri.entries.len() {
+        if ri.entries.get_view(i) is .Some(entry) {
+            let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+            proto_write_packed_u64(mut eb, 1u32, entry.positions.view_of())
+            if entry.statistics is .Some(st) {
+                let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+                encode_column_statistics(st, mut sb)
+                proto_write_bytes(mut eb, 2u32, sb.view_of())
+            }
+            proto_write_bytes(mut out, 1u32, eb.view_of())
+        }
+        i += 1u64
+    }
+}
+
+/// `orc.proto.BloomFilter`
+pub struct BloomFilter {
+    pub num_hash_functions: u32
+    pub bitset: Vec<u64>
+    pub utf8_bitset: Option<Vec<u8>>
+}
+
+/// `orc.proto.BloomFilterIndex`
+pub struct BloomFilterIndex {
+    pub bloom_filters: Vec<BloomFilter>
+}
+
+pub fn decode_bloom_filter_index(bytes: [u8]) -> BloomFilterIndex fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(bytes)
+    let filters: Vec<BloomFilter> = Vec.new()
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                let fb: [u8] = r.read_bytes_view()?
+                let fr: ProtoReader = ProtoReader.new(fb)
+                let num_hash_functions: u32 = 0u32
+                let bitset: Vec<u64> = Vec.new()
+                let utf8_bitset: Option<Vec<u8>> = .None
+                loop {
+                    let .Some((ft, fw)) = fr.read_tag()? else { break }
+                    match ft {
+                        1u32 => {
+                            if fw != WIRE_VARINT { fail .InvalidProtobuf }
+                            num_hash_functions = fr.read_varint_u64()?.to_u32()
+                        }
+                        2u32 => {
+                            if fw == WIRE_FIXED64 {
+                                bitset.push(fr.read_fixed64()?)
+                            } else if fw == WIRE_LEN {
+                                let packed: [u8] = fr.read_bytes_view()?
+                                if (packed.len() & 7u64) != 0u64 {
+                                    fail .InvalidProtobuf
+                                }
+                                let p: u64 = 0u64
+                                while p < packed.len() {
+                                    bitset.push(std.bytes.load_u64_le(packed, p))
+                                    p += 8u64
+                                }
+                            } else {
+                                fail .InvalidProtobuf
+                            }
+                        }
+                        3u32 => {
+                            if fw != WIRE_LEN { fail .InvalidProtobuf }
+                            utf8_bitset = .Some(fr.read_bytes_vec()?)
+                        }
+                        _ => fr.skip_field(fw)?,
+                    }
+                }
+                filters.push(BloomFilter {
+                    num_hash_functions,
+                    bitset: move bitset,
+                    utf8_bitset: move utf8_bitset,
+                })
+            }
+            _ => r.skip_field(wire)?,
+        }
+    }
+    BloomFilterIndex { bloom_filters: move filters }
+}
+
+pub fn encode_bloom_filter_index(idx: BloomFilterIndex, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < idx.bloom_filters.len() {
+        if idx.bloom_filters.get_view(i) is .Some(bf) {
+            let fb: std.bytes.Bytes = std.bytes.Bytes.new()
+            proto_write_uint32(mut fb, 1u32, bf.num_hash_functions)
+            let j: u64 = 0u64
+            while j < bf.bitset.len() {
+                proto_write_fixed64(mut fb, 2u32, bf.bitset[j])
+                j += 1u64
+            }
+            if bf.utf8_bitset is .Some(ub) {
+                proto_write_bytes(mut fb, 3u32, ub.view_of())
+            }
+            proto_write_bytes(mut out, 1u32, fb.view_of())
+        }
+        i += 1u64
+    }
+}

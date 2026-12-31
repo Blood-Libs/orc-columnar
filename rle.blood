@@ -1,0 +1,2409 @@
+/// Zero-allocation Apache ORC stream encoders and decoders:
+/// - Byte RLE (`decode_byte_rle_into`, `encode_byte_rle`)
+/// - Boolean RLE MSB-first (`decode_bool_rle_into`, `encode_bool_rle`)
+/// - Integer RLE v1 (`decode_rle_v1_i64_into`, `encode_rle_v1_i64`)
+/// - Integer RLE v2 — all 4 sub-encodings (`SHORT_REPEAT`, `DIRECT`, `PATCHED_BASE`, `DELTA`)
+///   with zero heap allocations on decode (`decode_rle_v2_i64_into`, `decode_rle_v2_i32_into`,
+///   `decode_rle_v2_i16_into`) and full adaptive `encode_rle_v2_i64`
+/// - IEEE-754 little-endian `f32`/`f64` (`decode_f32_le_into`, `decode_f64_le_into`)
+/// - ORC Timestamp (`OrcTimestamp` with 2015-01-01 epoch, 10^(zeros+1) nanos, ORC-763)
+/// - ORC 128-bit Decimal (`OrcDecimal` with unbounded zigzag varint + scale repair)
+namespace orc_columnar
+
+// ---------------------------------------------------------------------------
+// 1. Byte RLE (ORC RunLengthByte)
+// ---------------------------------------------------------------------------
+
+pub const BYTE_RLE_MIN_REPEAT: u64 = 3u64
+pub const BYTE_RLE_MAX_REPEAT: u64 = 130u64
+pub const BYTE_RLE_MAX_LITERAL: u64 = 128u64
+
+/// Decode exactly `count` bytes from an ORC Byte RLE stream into `out[0..count]` with 0 allocations.
+/// Returns the number of input bytes consumed.
+pub fn decode_byte_rle_into(stream: [u8], count: u64, mut out: [u8]) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+    while written < count {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let header: u8 = stream[pos]
+        pos += 1u64
+        if header < 0x80u8 {
+            let run_len: u64 = header.to_u64() + BYTE_RLE_MIN_REPEAT
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let val: u8 = stream[pos]
+            pos += 1u64
+            let rem: u64 = count - written
+            let take: u64 = if run_len < rem { run_len } else { rem }
+            let k: u64 = 0u64
+            while k < take {
+                out[written + k] = val
+                k += 1u64
+            }
+            written += take
+        } else {
+            let lit_len: u64 = 256u64 - header.to_u64()
+            if lit_len > n - pos {
+                fail .InvalidRleStream
+            }
+            let rem: u64 = count - written
+            let take: u64 = if lit_len < rem { lit_len } else { rem }
+            let k: u64 = 0u64
+            while k < take {
+                out[written + k] = stream[pos + k]
+                k += 1u64
+            }
+            pos += lit_len
+            written += take
+        }
+    }
+    pos
+}
+
+/// Decode `count` signed `i8` values from an ORC Byte RLE stream into `out[0..count]`.
+pub fn decode_i8_rle_into(stream: [u8], count: u64, mut out: [i8]) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+    while written < count {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let header: u8 = stream[pos]
+        pos += 1u64
+        if header < 0x80u8 {
+            let run_len: u64 = header.to_u64() + BYTE_RLE_MIN_REPEAT
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let val: i8 = stream[pos].to_i8()
+            pos += 1u64
+            let rem: u64 = count - written
+            let take: u64 = if run_len < rem { run_len } else { rem }
+            let k: u64 = 0u64
+            while k < take {
+                out[written + k] = val
+                k += 1u64
+            }
+            written += take
+        } else {
+            let lit_len: u64 = 256u64 - header.to_u64()
+            if lit_len > n - pos {
+                fail .InvalidRleStream
+            }
+            let rem: u64 = count - written
+            let take: u64 = if lit_len < rem { lit_len } else { rem }
+            let k: u64 = 0u64
+            while k < take {
+                out[written + k] = stream[pos + k].to_i8()
+                k += 1u64
+            }
+            pos += lit_len
+            written += take
+        }
+    }
+    pos
+}
+
+priv fn write_byte_rle_run(mut out: std.bytes.Bytes, val: u8, run_len: u64) {
+    out.push_byte((run_len - BYTE_RLE_MIN_REPEAT).to_u8())
+    out.push_byte(val)
+}
+
+priv fn write_byte_rle_literals(mut out: std.bytes.Bytes, lits: [u8], len: u64) {
+    out.push_byte((256u64 - len).to_u8())
+    out.push_bytes(lits[0u64..len])
+}
+
+/// Encode bytes into an Apache ORC Byte RLE stream.
+pub fn encode_byte_rle(values: [u8], mut out: std.bytes.Bytes) {
+    let lits: [u8; 128] = [0u8; 128]
+    let num_lits: u64 = 0u64
+    let tail_run: u64 = 0u64
+    let in_run: bool = false
+    let run_val: u8 = 0u8
+
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        let v: u8 = values[i]
+        if num_lits == 0u64 {
+            in_run = false
+            lits[0u64] = v
+            num_lits = 1u64
+            tail_run = 1u64
+        } else if in_run {
+            if v == run_val {
+                num_lits += 1u64
+                if num_lits == BYTE_RLE_MAX_REPEAT {
+                    write_byte_rle_run(mut out, run_val, BYTE_RLE_MAX_REPEAT)
+                    in_run = false
+                    num_lits = 0u64
+                    tail_run = 0u64
+                }
+            } else {
+                write_byte_rle_run(mut out, run_val, num_lits)
+                in_run = false
+                lits[0u64] = v
+                num_lits = 1u64
+                tail_run = 1u64
+            }
+        } else {
+            if v == lits[num_lits - 1u64] {
+                tail_run += 1u64
+            } else {
+                tail_run = 1u64
+            }
+            if tail_run == BYTE_RLE_MIN_REPEAT {
+                if num_lits + 1u64 == BYTE_RLE_MIN_REPEAT {
+                    in_run = true
+                    run_val = v
+                    num_lits = BYTE_RLE_MIN_REPEAT
+                } else {
+                    let flush_len: u64 = num_lits - (BYTE_RLE_MIN_REPEAT - 1u64)
+                    write_byte_rle_literals(mut out, lits, flush_len)
+                    in_run = true
+                    run_val = v
+                    num_lits = BYTE_RLE_MIN_REPEAT
+                }
+            } else {
+                lits[num_lits] = v
+                num_lits += 1u64
+                if num_lits == BYTE_RLE_MAX_LITERAL {
+                    write_byte_rle_literals(mut out, lits, BYTE_RLE_MAX_LITERAL)
+                    num_lits = 0u64
+                    tail_run = 0u64
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if num_lits > 0u64 {
+        if in_run {
+            write_byte_rle_run(mut out, run_val, num_lits)
+        } else {
+            write_byte_rle_literals(mut out, lits, num_lits)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Boolean RLE (MSB-First Bit-Packed over Byte RLE)
+// ---------------------------------------------------------------------------
+
+/// Decode `count` booleans (MSB-first bit order) from an ORC Boolean/PRESENT RLE stream
+/// into `out[0..count]` with **0 heap allocations**. Returns the count of `true` values.
+pub fn decode_bool_rle_into(stream: [u8], count: u64, mut out: [bool]) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    if count == 0u64 {
+        return 0u64
+    }
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+    let true_count: u64 = 0u64
+
+    while written < count {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let header: u8 = stream[pos]
+        pos += 1u64
+        if header < 0x80u8 {
+            let run_bytes: u64 = header.to_u64() + BYTE_RLE_MIN_REPEAT
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let bval: u8 = stream[pos]
+            pos += 1u64
+            // Fast path for all-1s (0xFF) or all-0s (0x00) runs — very frequent in PRESENT streams
+            if bval == 0xFFu8 {
+                let bits_avail: u64 = run_bytes * 8u64
+                let rem: u64 = count - written
+                let take: u64 = if bits_avail < rem { bits_avail } else { rem }
+                let k: u64 = 0u64
+                while k < take {
+                    out[written + k] = true
+                    k += 1u64
+                }
+                written += take
+                true_count += take
+            } else if bval == 0x00u8 {
+                let bits_avail: u64 = run_bytes * 8u64
+                let rem: u64 = count - written
+                let take: u64 = if bits_avail < rem { bits_avail } else { rem }
+                let k: u64 = 0u64
+                while k < take {
+                    out[written + k] = false
+                    k += 1u64
+                }
+                written += take
+            } else {
+                let rb: u64 = 0u64
+                while rb < run_bytes && written < count {
+                    let rem: u64 = count - written
+                    let bits: u64 = if rem < 8u64 { rem } else { 8u64 }
+                    let bit: u64 = 0u64
+                    while bit < bits {
+                        let is_set: bool = ((bval >> (7u64 - bit).to_u8()) & 1u8) != 0u8
+                        out[written] = is_set
+                        if is_set {
+                            true_count += 1u64
+                        }
+                        written += 1u64
+                        bit += 1u64
+                    }
+                    rb += 1u64
+                }
+            }
+        } else {
+            let lit_bytes: u64 = 256u64 - header.to_u64()
+            if lit_bytes > n - pos {
+                fail .InvalidRleStream
+            }
+            let lb: u64 = 0u64
+            while lb < lit_bytes && written < count {
+                let bval: u8 = stream[pos + lb]
+                let rem: u64 = count - written
+                if rem >= 8u64 {
+                    let b0: bool = (bval & 0x80u8) != 0u8
+                    let b1: bool = (bval & 0x40u8) != 0u8
+                    let b2: bool = (bval & 0x20u8) != 0u8
+                    let b3: bool = (bval & 0x10u8) != 0u8
+                    let b4: bool = (bval & 0x08u8) != 0u8
+                    let b5: bool = (bval & 0x04u8) != 0u8
+                    let b6: bool = (bval & 0x02u8) != 0u8
+                    let b7: bool = (bval & 0x01u8) != 0u8
+                    out[written] = b0
+                    out[written + 1u64] = b1
+                    out[written + 2u64] = b2
+                    out[written + 3u64] = b3
+                    out[written + 4u64] = b4
+                    out[written + 5u64] = b5
+                    out[written + 6u64] = b6
+                    out[written + 7u64] = b7
+                    if b0 { true_count += 1u64 }
+                    if b1 { true_count += 1u64 }
+                    if b2 { true_count += 1u64 }
+                    if b3 { true_count += 1u64 }
+                    if b4 { true_count += 1u64 }
+                    if b5 { true_count += 1u64 }
+                    if b6 { true_count += 1u64 }
+                    if b7 { true_count += 1u64 }
+                    written += 8u64
+                } else {
+                    let bit: u64 = 0u64
+                    while bit < rem {
+                        let is_set: bool = ((bval >> (7u64 - bit).to_u8()) & 1u8) != 0u8
+                        out[written] = is_set
+                        if is_set {
+                            true_count += 1u64
+                        }
+                        written += 1u64
+                        bit += 1u64
+                    }
+                }
+                lb += 1u64
+            }
+            pos += lit_bytes
+        }
+    }
+    true_count
+}
+
+/// Encode booleans (MSB-first packed bytes -> Byte RLE) into `out`.
+pub fn encode_bool_rle(values: [bool], mut out: std.bytes.Bytes) {
+    let n: u64 = values.len()
+    if n == 0u64 {
+        return
+    }
+    let num_bytes: u64 = div_ceil_u64(n, 8u64)
+    let packed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(num_bytes)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = 0u8
+        let bit: u64 = 0u64
+        while bit < 8u64 && i + bit < n {
+            if values[i + bit] {
+                b = b | (1u8 << (7u64 - bit).to_u8())
+            }
+            bit += 1u64
+        }
+        packed.push_byte(b)
+        i += 8u64
+    }
+    encode_byte_rle(packed.view_of(), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Base-128 Varint Helpers (for RLE v1 & RLE v2)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn read_rle_varint_u64(data: [u8], mut pos: u64) -> u64 fails { OrcError } {
+    let res: u64 = 0u64
+    let shift: u64 = 0u64
+    let n: u64 = data.len()
+    loop {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let b: u8 = data[pos]
+        pos += 1u64
+        if shift == 63u64 {
+            if (b & 0xFEu8) != 0u8 {
+                fail .InvalidRleStream
+            }
+            res = res | ((b & 1u8).to_u64() << 63u64)
+            return res
+        }
+        res = res | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return res
+        }
+        shift += 7u64
+    }
+}
+
+@inline
+priv fn read_rle_varint_i64(data: [u8], mut pos: u64, signed: bool) -> i64 fails { OrcError } {
+    let raw: u64 = read_rle_varint_u64(data, mut pos)?
+    if signed {
+        zigzag_decode_u64(raw)
+    } else {
+        raw.to_i64()
+    }
+}
+
+priv fn write_rle_varint_i64(mut out: std.bytes.Bytes, value: i64, signed: bool) {
+    let raw: u64 = if signed { zigzag_encode_i64(value) } else { value.to_u64() }
+    proto_write_varint(mut out, raw)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Integer RLE v1
+// ---------------------------------------------------------------------------
+
+pub const RLE_V1_MIN_RUN: u64 = 3u64
+pub const RLE_V1_MAX_RUN: u64 = 130u64
+pub const RLE_V1_MAX_LIT: u64 = 128u64
+
+/// Decode `count` integers from an ORC RLE v1 stream into `out[0..count]` with 0 heap allocations.
+pub fn decode_rle_v1_i64_into(
+    stream: [u8],
+    count: u64,
+    signed: bool,
+    mut out: [i64],
+) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+
+    while written < count {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let header: u8 = stream[pos]
+        pos += 1u64
+        if header >= 0x80u8 {
+            // Literals: count = 256 - header
+            let lit_len: u64 = 256u64 - header.to_u64()
+            if written + lit_len > count {
+                fail .InvalidRleStream
+            }
+            let k: u64 = 0u64
+            while k < lit_len {
+                out[written + k] = read_rle_varint_i64(stream, mut pos, signed)?
+                k += 1u64
+            }
+            written += lit_len
+        } else {
+            // Run: length = header + 3, followed by signed i8 delta and varint base
+            let run_len: u64 = header.to_u64() + RLE_V1_MIN_RUN
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let delta: i64 = stream[pos].to_i8().to_i64()
+            pos += 1u64
+            let base: i64 = read_rle_varint_i64(stream, mut pos, signed)?
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let acc: i64 = base
+            out[written] = acc
+            let k: u64 = 1u64
+            while k < run_len {
+                acc = checked_add_i64(acc, delta)?
+                out[written + k] = acc
+                k += 1u64
+            }
+            written += run_len
+        }
+    }
+    pos
+}
+
+/// Decode `count` signed `i32` integers from an ORC RLE v1 stream into `out[0..count]`.
+pub fn decode_rle_v1_i32_into(
+    stream: [u8],
+    count: u64,
+    signed: bool,
+    mut out: [i32],
+) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+
+    while written < count {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let header: u8 = stream[pos]
+        pos += 1u64
+        if header >= 0x80u8 {
+            let lit_len: u64 = 256u64 - header.to_u64()
+            if written + lit_len > count {
+                fail .InvalidRleStream
+            }
+            let k: u64 = 0u64
+            while k < lit_len {
+                let raw: u64 = read_rle_varint_u64(stream, mut pos)?
+                let v: i32 = if signed { zigzag_decode_u32(raw.to_u32()) } else { raw.to_i32() }
+                out[written + k] = v
+                k += 1u64
+            }
+            written += lit_len
+        } else {
+            let run_len: u64 = header.to_u64() + RLE_V1_MIN_RUN
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let delta: i64 = stream[pos].to_i8().to_i64()
+            pos += 1u64
+            let raw: u64 = read_rle_varint_u64(stream, mut pos)?
+            let base: i64 = (if signed { zigzag_decode_u32(raw.to_u32()) } else { raw.to_i32() }).to_i64()
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let acc: i64 = base
+            out[written] = acc.to_i32()
+            let k: u64 = 1u64
+            while k < run_len {
+                acc = checked_add_i64(acc, delta)?
+                if acc < std.i32.MIN.to_i64() || acc > std.i32.MAX.to_i64() {
+                    fail .IntegerOverflow
+                }
+                out[written + k] = acc.to_i32()
+                k += 1u64
+            }
+            written += run_len
+        }
+    }
+    pos
+}
+
+/// Encode `i64` values using Apache ORC Integer RLE v1.
+pub fn encode_rle_v1_i64(values: [i64], signed: bool, mut out: std.bytes.Bytes) {
+    let buf: [i64; 128] = [0i64; 128]
+    let buf_len: u64 = 0u64
+    let in_run: bool = false
+    let run_base: i64 = 0i64
+    let run_delta: i64 = 0i64
+    let run_len: u64 = 0u64
+
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        let v: i64 = values[i]
+        if !in_run && buf_len == 0u64 {
+            buf[0u64] = v
+            buf_len = 1u64
+        } else if in_run {
+            let expected: i64 = run_base + run_delta * run_len.to_i64()
+            if v == expected {
+                run_len += 1u64
+                if run_len == RLE_V1_MAX_RUN {
+                    out.push_byte((run_len - RLE_V1_MIN_RUN).to_u8())
+                    out.push_byte(run_delta.to_i8().to_u8())
+                    write_rle_varint_i64(mut out, run_base, signed)
+                    in_run = false
+                    run_len = 0u64
+                }
+            } else {
+                out.push_byte((run_len - RLE_V1_MIN_RUN).to_u8())
+                out.push_byte(run_delta.to_i8().to_u8())
+                write_rle_varint_i64(mut out, run_base, signed)
+                in_run = false
+                run_len = 0u64
+                buf[0u64] = v
+                buf_len = 1u64
+            }
+        } else {
+            buf[buf_len] = v
+            buf_len += 1u64
+            let can_run: bool = false
+            let d: i64 = 0i64
+            if buf_len >= RLE_V1_MIN_RUN {
+                let d1: i64 = wrapping_add_i64(buf[buf_len - 1u64], wrapping_add_i64(0i64, -buf[buf_len - 2u64]))
+                let d0: i64 = wrapping_add_i64(buf[buf_len - 2u64], wrapping_add_i64(0i64, -buf[buf_len - 3u64]))
+                if d1 == d0 && d1 >= -128i64 && d1 <= 127i64 {
+                    // Verify no wraparound occurred
+                    if buf[buf_len - 2u64] + d1 == buf[buf_len - 1u64] && buf[buf_len - 3u64] + d0 == buf[buf_len - 2u64] {
+                        can_run = true
+                        d = d1
+                    }
+                }
+            }
+            if can_run {
+                if buf_len > RLE_V1_MIN_RUN {
+                    let lit_cnt: u64 = buf_len - RLE_V1_MIN_RUN
+                    out.push_byte((256u64 - lit_cnt).to_u8())
+                    let k: u64 = 0u64
+                    while k < lit_cnt {
+                        write_rle_varint_i64(mut out, buf[k], signed)
+                        k += 1u64
+                    }
+                }
+                in_run = true
+                run_base = buf[buf_len - RLE_V1_MIN_RUN]
+                run_delta = d
+                run_len = RLE_V1_MIN_RUN
+                buf_len = 0u64
+            } else if buf_len == RLE_V1_MAX_LIT {
+                out.push_byte((256u64 - RLE_V1_MAX_LIT).to_u8())
+                let k: u64 = 0u64
+                while k < RLE_V1_MAX_LIT {
+                    write_rle_varint_i64(mut out, buf[k], signed)
+                    k += 1u64
+                }
+                buf_len = 0u64
+            }
+        }
+        i += 1u64
+    }
+
+    if in_run {
+        out.push_byte((run_len - RLE_V1_MIN_RUN).to_u8())
+        out.push_byte(run_delta.to_i8().to_u8())
+        write_rle_varint_i64(mut out, run_base, signed)
+    } else if buf_len > 0u64 {
+        out.push_byte((256u64 - buf_len).to_u8())
+        let k: u64 = 0u64
+        while k < buf_len {
+            write_rle_varint_i64(mut out, buf[k], signed)
+            k += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Integer RLE v2 — Bit-Width Table & Zero-Alloc MSB Bit Unpacking
+// ---------------------------------------------------------------------------
+
+pub const RLE_V2_MAX_RUN_LENGTH: u64 = 512u64
+pub const RLE_V2_SHORT_REPEAT_MIN: u64 = 3u64
+pub const RLE_V2_SHORT_REPEAT_MAX: u64 = 10u64
+
+/// 32-entry ORC RLE v2 bit-width decoding table (`0..=31` -> `1..=64`).
+@inline(always)
+pub fn rle_v2_decode_bit_width(encoded: u8) -> u32 {
+    if encoded <= 23u8 {
+        return encoded.to_u32() + 1u32
+    }
+    match encoded {
+        24u8 => 26u32,
+        25u8 => 28u32,
+        26u8 => 30u32,
+        27u8 => 32u32,
+        28u8 => 40u32,
+        29u8 => 48u32,
+        30u8 => 56u32,
+        _ => 64u32,
+    }
+}
+
+/// Round any bit count `0..=64` up to the closest valid ORC RLE v2 fixed bit-width (`1..=64`).
+@inline(always)
+pub fn rle_v2_closest_fixed_bits(n: u32) -> u32 {
+    if n == 0u32 {
+        return 1u32
+    }
+    if n <= 24u32 {
+        return n
+    }
+    if n <= 26u32 { return 26u32 }
+    if n <= 28u32 { return 28u32 }
+    if n <= 30u32 { return 30u32 }
+    if n <= 32u32 { return 32u32 }
+    if n <= 40u32 { return 40u32 }
+    if n <= 48u32 { return 48u32 }
+    if n <= 56u32 { return 56u32 }
+    64u32
+}
+
+/// Round bit count `0..=64` up to closest aligned bit width (`1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64`).
+@inline(always)
+pub fn rle_v2_closest_aligned_bits(n: u32) -> u32 {
+    if n <= 1u32 { return 1u32 }
+    if n == 2u32 { return 2u32 }
+    if n <= 4u32 { return 4u32 }
+    if n <= 8u32 { return 8u32 }
+    if n <= 16u32 { return 16u32 }
+    if n <= 24u32 { return 24u32 }
+    if n <= 32u32 { return 32u32 }
+    if n <= 40u32 { return 40u32 }
+    if n <= 48u32 { return 48u32 }
+    if n <= 56u32 { return 56u32 }
+    64u32
+}
+
+/// Inverse of `rle_v2_decode_bit_width`: maps a bit count `0..=64` to 5-bit code `0..=31`.
+@inline(always)
+pub fn rle_v2_encode_bit_width(n: u32) -> u8 {
+    let w: u32 = rle_v2_closest_fixed_bits(n)
+    if w <= 24u32 {
+        return (w - 1u32).to_u8()
+    }
+    match w {
+        26u32 => 24u8,
+        28u32 => 25u8,
+        30u32 => 26u8,
+        32u32 => 27u8,
+        40u32 => 28u8,
+        48u32 => 29u8,
+        56u32 => 30u8,
+        _ => 31u8,
+    }
+}
+
+/// Read `byte_width` (`1..=8`) big-endian bytes into an unsigned `u64`.
+@inline(always)
+priv fn read_be_u64(data: [u8], mut pos: u64, byte_width: u64) -> u64 fails { OrcError } {
+    if byte_width > data.len() - pos {
+        fail .InvalidRleStream
+    }
+    let v: u64 = 0u64
+    let k: u64 = 0u64
+    while k < byte_width {
+        v = (v << 8u64) | data[pos + k].to_u64()
+        k += 1u64
+    }
+    pos += byte_width
+    v
+}
+
+/// Unpack `count` MSB-first bit-packed unsigned integers of `bit_width` (`1..=64`) into `out[start..start+count]`.
+@overflow(wrap)
+priv fn unpack_ints_u64_into(
+    data: [u8],
+    mut pos: u64,
+    count: u64,
+    bit_width: u32,
+    mut out: [u64],
+    start: u64,
+) fails { OrcError } {
+    let total_bits: u64 = count * bit_width.to_u64()
+    let needed_bytes: u64 = div_ceil_u64(total_bits, 8u64)
+    if needed_bytes > data.len() - pos {
+        fail .InvalidRleStream
+    }
+
+    if bit_width == 1u32 {
+        let full_bytes: u64 = count >> 3u64
+        let i: u64 = 0u64
+        let dst: u64 = start
+        while i < full_bytes {
+            let b: u8 = data[pos + i]
+            out[dst] = ((b >> 7u8) & 1u8).to_u64()
+            out[dst + 1u64] = ((b >> 6u8) & 1u8).to_u64()
+            out[dst + 2u64] = ((b >> 5u8) & 1u8).to_u64()
+            out[dst + 3u64] = ((b >> 4u8) & 1u8).to_u64()
+            out[dst + 4u64] = ((b >> 3u8) & 1u8).to_u64()
+            out[dst + 5u64] = ((b >> 2u8) & 1u8).to_u64()
+            out[dst + 6u64] = ((b >> 1u8) & 1u8).to_u64()
+            out[dst + 7u64] = (b & 1u8).to_u64()
+            dst += 8u64
+            i += 1u64
+        }
+        pos += full_bytes
+        let rem: u64 = count & 7u64
+        if rem > 0u64 {
+            let b: u8 = data[pos]
+            pos += 1u64
+            let r: u64 = 0u64
+            while r < rem {
+                out[dst + r] = ((b >> (7u64 - r).to_u8()) & 1u8).to_u64()
+                r += 1u64
+            }
+        }
+        return
+    }
+
+    if bit_width == 2u32 {
+        let full_bytes: u64 = count >> 2u64
+        let i: u64 = 0u64
+        let dst: u64 = start
+        while i < full_bytes {
+            let b: u8 = data[pos + i]
+            out[dst] = ((b >> 6u8) & 3u8).to_u64()
+            out[dst + 1u64] = ((b >> 4u8) & 3u8).to_u64()
+            out[dst + 2u64] = ((b >> 2u8) & 3u8).to_u64()
+            out[dst + 3u64] = (b & 3u8).to_u64()
+            dst += 4u64
+            i += 1u64
+        }
+        pos += full_bytes
+        let rem: u64 = count & 3u64
+        if rem > 0u64 {
+            let b: u8 = data[pos]
+            pos += 1u64
+            let r: u64 = 0u64
+            while r < rem {
+                out[dst + r] = ((b >> (6u64 - r * 2u64).to_u8()) & 3u8).to_u64()
+                r += 1u64
+            }
+        }
+        return
+    }
+
+    if bit_width == 4u32 {
+        let full_bytes: u64 = count >> 1u64
+        let i: u64 = 0u64
+        let dst: u64 = start
+        while i < full_bytes {
+            let b: u8 = data[pos + i]
+            out[dst] = ((b >> 4u8) & 0x0Fu8).to_u64()
+            out[dst + 1u64] = (b & 0x0Fu8).to_u64()
+            dst += 2u64
+            i += 1u64
+        }
+        pos += full_bytes
+        if (count & 1u64) != 0u64 {
+            let b: u8 = data[pos]
+            pos += 1u64
+            out[dst] = ((b >> 4u8) & 0x0Fu8).to_u64()
+        }
+        return
+    }
+
+    if bit_width == 8u32 {
+        let i: u64 = 0u64
+        while i < count {
+            out[start + i] = data[pos + i].to_u64()
+            i += 1u64
+        }
+        pos += count
+        return
+    }
+
+    if bit_width == 16u32 {
+        let i: u64 = 0u64
+        while i < count {
+            let p: u64 = pos + i * 2u64
+            out[start + i] = (data[p].to_u64() << 8u64) | data[p + 1u64].to_u64()
+            i += 1u64
+        }
+        pos += count * 2u64
+        return
+    }
+
+    if bit_width == 32u32 {
+        let i: u64 = 0u64
+        while i < count {
+            let p: u64 = pos + i * 4u64
+            out[start + i] = std.bytes.load_u32_be(data, p).to_u64()
+            i += 1u64
+        }
+        pos += count * 4u64
+        return
+    }
+
+    if bit_width == 64u32 {
+        let i: u64 = 0u64
+        while i < count {
+            let p: u64 = pos + i * 8u64
+            out[start + i] = std.bytes.load_u64_be(data, p)
+            i += 1u64
+        }
+        pos += count * 8u64
+        return
+    }
+
+    if (bit_width & 7u32) == 0u32 {
+        let nbytes: u64 = (bit_width >> 3u32).to_u64()
+        let i: u64 = 0u64
+        while i < count {
+            let v: u64 = 0u64
+            let k: u64 = 0u64
+            while k < nbytes {
+                v = (v << 8u64) | data[pos + k].to_u64()
+                k += 1u64
+            }
+            pos += nbytes
+            out[start + i] = v
+            i += 1u64
+        }
+        return
+    }
+
+    // General unaligned MSB-first bit unpacking (safe for all 1..=63 bit widths)
+    let bits_left: u32 = 0u32
+    let current_byte: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let result: u64 = 0u64
+        let to_read: u32 = bit_width
+        while to_read > bits_left {
+            if bits_left > 0u32 {
+                result = result << bits_left.to_u64()
+                let mask: u64 = (1u64 << bits_left.to_u64()) - 1u64
+                result = result | (current_byte & mask)
+                to_read -= bits_left
+            }
+            current_byte = data[pos].to_u64()
+            pos += 1u64
+            bits_left = 8u32
+        }
+        if to_read > 0u32 {
+            result = result << to_read.to_u64()
+            bits_left -= to_read
+            let bits: u64 = current_byte >> bits_left.to_u64()
+            let mask: u64 = (1u64 << to_read.to_u64()) - 1u64
+            result = result | (bits & mask)
+        }
+        out[start + i] = result
+        i += 1u64
+    }
+}
+
+/// Fast zero-alloc unpack directly into `out: [i64]` with optional zigzag decoding.
+@overflow(wrap)
+priv fn unpack_direct_i64_into(
+    data: [u8],
+    mut pos: u64,
+    count: u64,
+    bit_width: u32,
+    signed: bool,
+    mut out: [i64],
+    start: u64,
+) fails { OrcError } {
+    let total_bits: u64 = count * bit_width.to_u64()
+    let needed_bytes: u64 = div_ceil_u64(total_bits, 8u64)
+    if needed_bytes > data.len() - pos {
+        fail .InvalidRleStream
+    }
+
+    if bit_width == 8u32 {
+        let i: u64 = 0u64
+        if signed {
+            while i < count {
+                out[start + i] = zigzag_decode_u64(data[pos + i].to_u64())
+                i += 1u64
+            }
+        } else {
+            while i < count {
+                out[start + i] = data[pos + i].to_i64()
+                i += 1u64
+            }
+        }
+        pos += count
+        return
+    }
+
+    if bit_width == 16u32 {
+        let i: u64 = 0u64
+        if signed {
+            while i < count {
+                let p: u64 = pos + i * 2u64
+                let raw: u64 = (data[p].to_u64() << 8u64) | data[p + 1u64].to_u64()
+                out[start + i] = zigzag_decode_u64(raw)
+                i += 1u64
+            }
+        } else {
+            while i < count {
+                let p: u64 = pos + i * 2u64
+                let raw: u64 = (data[p].to_u64() << 8u64) | data[p + 1u64].to_u64()
+                out[start + i] = raw.to_i64()
+                i += 1u64
+            }
+        }
+        pos += count * 2u64
+        return
+    }
+
+    if bit_width == 32u32 {
+        let i: u64 = 0u64
+        if signed {
+            while i < count {
+                let raw: u64 = std.bytes.load_u32_be(data, pos + i * 4u64).to_u64()
+                out[start + i] = zigzag_decode_u64(raw)
+                i += 1u64
+            }
+        } else {
+            while i < count {
+                out[start + i] = std.bytes.load_u32_be(data, pos + i * 4u64).to_i64()
+                i += 1u64
+            }
+        }
+        pos += count * 4u64
+        return
+    }
+
+    if bit_width == 64u32 {
+        let i: u64 = 0u64
+        if signed {
+            while i < count {
+                let raw: u64 = std.bytes.load_u64_be(data, pos + i * 8u64)
+                out[start + i] = zigzag_decode_u64(raw)
+                i += 1u64
+            }
+        } else {
+            while i < count {
+                out[start + i] = std.bytes.load_u64_be(data, pos + i * 8u64).to_i64()
+                i += 1u64
+            }
+        }
+        pos += count * 8u64
+        return
+    }
+
+    if bit_width == 1u32 || bit_width == 2u32 || bit_width == 4u32 || (bit_width & 7u32) == 0u32 {
+        let tmp: [u64; 512] = [0u64; 512]
+        unpack_ints_u64_into(data, mut pos, count, bit_width, mut tmp, 0u64)?
+        let i: u64 = 0u64
+        if signed {
+            while i < count {
+                out[start + i] = zigzag_decode_u64(tmp[i])
+                i += 1u64
+            }
+        } else {
+            while i < count {
+                out[start + i] = tmp[i].to_i64()
+                i += 1u64
+            }
+        }
+        return
+    }
+
+    let bits_left: u32 = 0u32
+    let current_byte: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let result: u64 = 0u64
+        let to_read: u32 = bit_width
+        while to_read > bits_left {
+            if bits_left > 0u32 {
+                result = result << bits_left.to_u64()
+                let mask: u64 = (1u64 << bits_left.to_u64()) - 1u64
+                result = result | (current_byte & mask)
+                to_read -= bits_left
+            }
+            current_byte = data[pos].to_u64()
+            pos += 1u64
+            bits_left = 8u32
+        }
+        if to_read > 0u32 {
+            result = result << to_read.to_u64()
+            bits_left -= to_read
+            let bits: u64 = current_byte >> bits_left.to_u64()
+            let mask: u64 = (1u64 << to_read.to_u64()) - 1u64
+            result = result | (bits & mask)
+        }
+        out[start + i] = if signed { zigzag_decode_u64(result) } else { result.to_i64() }
+        i += 1u64
+    }
+}
+
+/// Decode `count` 64-bit integers from an Apache ORC RLE v2 stream (all 4 sub-encodings:
+/// `SHORT_REPEAT`, `DIRECT`, `PATCHED_BASE`, `DELTA`) directly into `out[0..count]`
+/// with **0 heap allocations**.
+pub fn decode_rle_v2_i64_into(
+    stream: [u8],
+    count: u64,
+    signed: bool,
+    mut out: [i64],
+) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+
+    while written < count {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let header: u8 = stream[pos]
+        pos += 1u64
+        let enc_type: u8 = (header >> 6u8) & 0x03u8
+
+        if enc_type == 0u8 {
+            // SHORT_REPEAT (00)
+            let byte_width: u64 = (((header >> 3u8) & 0x07u8).to_u64()) + 1u64
+            let run_len: u64 = ((header & 0x07u8).to_u64()) + RLE_V2_SHORT_REPEAT_MIN
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let raw: u64 = read_be_u64(stream, mut pos, byte_width)?
+            let val: i64 = if signed { zigzag_decode_u64(raw) } else { raw.to_i64() }
+            let k: u64 = 0u64
+            while k < run_len {
+                out[written + k] = val
+                k += 1u64
+            }
+            written += run_len
+        } else if enc_type == 1u8 {
+            // DIRECT (01)
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let second: u8 = stream[pos]
+            pos += 1u64
+            let bit_width: u32 = rle_v2_decode_bit_width((header >> 1u8) & 0x1Fu8)
+            let run_len: u64 = ((((header & 1u8).to_u64()) << 8u64) | second.to_u64()) + 1u64
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            unpack_direct_i64_into(stream, mut pos, run_len, bit_width, signed, mut out, written)?
+            written += run_len
+        } else if enc_type == 2u8 {
+            // PATCHED_BASE (10)
+            if n - pos < 3u64 {
+                fail .InvalidRleStream
+            }
+            let second: u8 = stream[pos]
+            let third: u8 = stream[pos + 1u64]
+            let fourth: u8 = stream[pos + 2u64]
+            pos += 3u64
+
+            let val_bw: u32 = rle_v2_decode_bit_width((header >> 1u8) & 0x1Fu8)
+            let run_len: u64 = ((((header & 1u8).to_u64()) << 8u64) | second.to_u64()) + 1u64
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let base_bw: u64 = (((third >> 5u8) & 0x07u8).to_u64()) + 1u64
+            let patch_bw: u32 = rle_v2_decode_bit_width(third & 0x1Fu8)
+            let pgw: u32 = (((fourth >> 5u8) & 0x07u8).to_u32()) + 1u32
+            let pll: u64 = (fourth & 0x1Fu8).to_u64()
+
+            let patch_total_bw: u32 = patch_bw + pgw
+            if patch_total_bw > 64u32 {
+                fail .InvalidRleStream
+            }
+
+            let raw_base: u64 = read_be_u64(stream, mut pos, base_bw)?
+            let base: i64 = if signed {
+                signed_msb_decode_i64(raw_base, base_bw)
+            } else {
+                raw_base.to_i64()
+            }
+
+            // Unpack base-reduced unsigned data values into stack scratch (run_len <= 512)
+            let raw_vals: [u64; 512] = [0u64; 512]
+            unpack_ints_u64_into(stream, mut pos, run_len, val_bw, mut raw_vals, 0u64)?
+
+            // Unpack patch list into stack scratch (pll <= 31)
+            let patches: [u64; 32] = [0u64; 32]
+            if pll > 0u64 {
+                let ceil_patch_bw: u32 = rle_v2_closest_fixed_bits(patch_total_bw)
+                unpack_ints_u64_into(stream, mut pos, pll, ceil_patch_bw, mut patches, 0u64)?
+            }
+
+            let patch_mask: u64 = if patch_bw >= 64u32 {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            } else {
+                (1u64 << patch_bw.to_u64()) - 1u64
+            }
+
+            let patch_idx: u64 = 0u64
+            let has_patch: bool = false
+            let actual_gap: u64 = 0u64
+            let current_patch: u64 = 0u64
+
+            if pll > 0u64 {
+                let p_entry: u64 = patches[0u64]
+                let c_gap: u64 = if patch_bw >= 64u32 { 0u64 } else { p_entry >> patch_bw.to_u64() }
+                let c_pat: u64 = p_entry & patch_mask
+                while c_gap == 255u64 && c_pat == 0u64 {
+                    actual_gap += 255u64
+                    patch_idx += 1u64
+                    if patch_idx >= pll {
+                        fail .InvalidRleStream
+                    }
+                    let pe: u64 = patches[patch_idx]
+                    c_gap = if patch_bw >= 64u32 { 0u64 } else { pe >> patch_bw.to_u64() }
+                    c_pat = pe & patch_mask
+                }
+                actual_gap += c_gap
+                current_patch = c_pat
+                has_patch = true
+            }
+
+            let idx: u64 = 0u64
+            while idx < run_len {
+                let v: u64 = raw_vals[idx]
+                if has_patch && idx == actual_gap {
+                    if val_bw >= 64u32 {
+                        fail .InvalidRleStream
+                    }
+                    let shifted_patch: u64 = current_patch << val_bw.to_u64()
+                    let patched_val: i64 = (v | shifted_patch).to_i64()
+                    out[written + idx] = wrapping_add_i64(patched_val, base)
+
+                    patch_idx += 1u64
+                    if patch_idx < pll {
+                        let pe: u64 = patches[patch_idx]
+                        let c_gap: u64 = if patch_bw >= 64u32 { 0u64 } else { pe >> patch_bw.to_u64() }
+                        let c_pat: u64 = pe & patch_mask
+                        let next_gap: u64 = 0u64
+                        while c_gap == 255u64 && c_pat == 0u64 {
+                            next_gap += 255u64
+                            patch_idx += 1u64
+                            if patch_idx >= pll {
+                                fail .InvalidRleStream
+                            }
+                            let pe2: u64 = patches[patch_idx]
+                            c_gap = if patch_bw >= 64u32 { 0u64 } else { pe2 >> patch_bw.to_u64() }
+                            c_pat = pe2 & patch_mask
+                        }
+                        actual_gap = idx + next_gap + c_gap
+                        current_patch = c_pat
+                    } else {
+                        has_patch = false
+                    }
+                } else {
+                    out[written + idx] = wrapping_add_i64(v.to_i64(), base)
+                }
+                idx += 1u64
+            }
+            written += run_len
+        } else {
+            // DELTA (11)
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let second: u8 = stream[pos]
+            pos += 1u64
+            let enc_delta_bw: u8 = (header >> 1u8) & 0x1Fu8
+            let delta_bw: u32 = if enc_delta_bw == 0u8 {
+                0u32
+            } else {
+                rle_v2_decode_bit_width(enc_delta_bw)
+            }
+            let run_len: u64 = ((((header & 1u8).to_u64()) << 8u64) | second.to_u64()) + 1u64
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+
+            let base_val: i64 = read_rle_varint_i64(stream, mut pos, signed)?
+            let delta_base: i64 = zigzag_decode_u64(read_rle_varint_u64(stream, mut pos)?)
+
+            out[written] = base_val
+            if delta_bw == 0u32 {
+                // Fixed delta
+                let acc: i64 = base_val
+                let k: u64 = 1u64
+                while k < run_len {
+                    acc = checked_add_i64(acc, delta_base)?
+                    out[written + k] = acc
+                    k += 1u64
+                }
+            } else {
+                if run_len < 2u64 {
+                    fail .InvalidRleStream
+                }
+                let second_val: i64 = checked_add_i64(base_val, delta_base)?
+                out[written + 1u64] = second_val
+                let rem_deltas: u64 = run_len - 2u64
+                if rem_deltas > 0u64 {
+                    let deltas_buf: [u64; 512] = [0u64; 512]
+                    unpack_ints_u64_into(stream, mut pos, rem_deltas, delta_bw, mut deltas_buf, 0u64)?
+                    let acc: i64 = second_val
+                    let k: u64 = 0u64
+                    if delta_base >= 0i64 {
+                        while k < rem_deltas {
+                            let d: i64 = deltas_buf[k].to_i64()
+                            acc = checked_add_i64(acc, d)?
+                            out[written + 2u64 + k] = acc
+                            k += 1u64
+                        }
+                    } else {
+                        while k < rem_deltas {
+                            let d: i64 = deltas_buf[k].to_i64()
+                            acc = checked_sub_i64(acc, d)?
+                            out[written + 2u64 + k] = acc
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+            written += run_len
+        }
+    }
+    pos
+}
+
+/// Decode `count` 32-bit integers from an ORC RLE v2 stream directly into `out[0..count]`
+/// with **0 heap allocations** (handles 32-bit zigzag correctly for `i32` / `DATE`!).
+pub fn decode_rle_v2_i32_into(
+    stream: [u8],
+    count: u64,
+    signed: bool,
+    mut out: [i32],
+) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+
+    while written < count {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let header: u8 = stream[pos]
+        pos += 1u64
+        let enc_type: u8 = (header >> 6u8) & 0x03u8
+
+        if enc_type == 0u8 {
+            // SHORT_REPEAT
+            let byte_width: u64 = (((header >> 3u8) & 0x07u8).to_u64()) + 1u64
+            if byte_width > 4u64 {
+                fail .InvalidRleStream
+            }
+            let run_len: u64 = ((header & 0x07u8).to_u64()) + RLE_V2_SHORT_REPEAT_MIN
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let raw: u64 = read_be_u64(stream, mut pos, byte_width)?
+            let val: i32 = if signed { zigzag_decode_u32(raw.to_u32()) } else { raw.to_i32() }
+            let k: u64 = 0u64
+            while k < run_len {
+                out[written + k] = val
+                k += 1u64
+            }
+            written += run_len
+        } else if enc_type == 1u8 {
+            // DIRECT
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let second: u8 = stream[pos]
+            pos += 1u64
+            let bit_width: u32 = rle_v2_decode_bit_width((header >> 1u8) & 0x1Fu8)
+            if bit_width > 32u32 {
+                fail .InvalidRleStream
+            }
+            let run_len: u64 = ((((header & 1u8).to_u64()) << 8u64) | second.to_u64()) + 1u64
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let tmp: [u64; 512] = [0u64; 512]
+            unpack_ints_u64_into(stream, mut pos, run_len, bit_width, mut tmp, 0u64)?
+            let k: u64 = 0u64
+            if signed {
+                while k < run_len {
+                    out[written + k] = zigzag_decode_u32(tmp[k].to_u32())
+                    k += 1u64
+                }
+            } else {
+                while k < run_len {
+                    out[written + k] = tmp[k].to_i32()
+                    k += 1u64
+                }
+            }
+            written += run_len
+        } else if enc_type == 2u8 {
+            // PATCHED_BASE
+            if n - pos < 3u64 {
+                fail .InvalidRleStream
+            }
+            let second: u8 = stream[pos]
+            let third: u8 = stream[pos + 1u64]
+            let fourth: u8 = stream[pos + 2u64]
+            pos += 3u64
+
+            let val_bw: u32 = rle_v2_decode_bit_width((header >> 1u8) & 0x1Fu8)
+            let run_len: u64 = ((((header & 1u8).to_u64()) << 8u64) | second.to_u64()) + 1u64
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let base_bw: u64 = (((third >> 5u8) & 0x07u8).to_u64()) + 1u64
+            let patch_bw: u32 = rle_v2_decode_bit_width(third & 0x1Fu8)
+            let pgw: u32 = (((fourth >> 5u8) & 0x07u8).to_u32()) + 1u32
+            let pll: u64 = (fourth & 0x1Fu8).to_u64()
+            if patch_bw + pgw > 64u32 {
+                fail .InvalidRleStream
+            }
+
+            let raw_base: u64 = read_be_u64(stream, mut pos, base_bw)?
+            let base: i64 = if signed { signed_msb_decode_i64(raw_base, base_bw) } else { raw_base.to_i64() }
+
+            let raw_vals: [u64; 512] = [0u64; 512]
+            unpack_ints_u64_into(stream, mut pos, run_len, val_bw, mut raw_vals, 0u64)?
+
+            let patches: [u64; 32] = [0u64; 32]
+            if pll > 0u64 {
+                unpack_ints_u64_into(stream, mut pos, pll, rle_v2_closest_fixed_bits(patch_bw + pgw), mut patches, 0u64)?
+            }
+
+            let patch_mask: u64 = if patch_bw >= 64u32 {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            } else {
+                (1u64 << patch_bw.to_u64()) - 1u64
+            }
+
+            let patch_idx: u64 = 0u64
+            let has_patch: bool = false
+            let actual_gap: u64 = 0u64
+            let current_patch: u64 = 0u64
+
+            if pll > 0u64 {
+                let p_entry: u64 = patches[0u64]
+                let c_gap: u64 = if patch_bw >= 64u32 { 0u64 } else { p_entry >> patch_bw.to_u64() }
+                let c_pat: u64 = p_entry & patch_mask
+                while c_gap == 255u64 && c_pat == 0u64 {
+                    actual_gap += 255u64
+                    patch_idx += 1u64
+                    if patch_idx >= pll {
+                        fail .InvalidRleStream
+                    }
+                    let pe: u64 = patches[patch_idx]
+                    c_gap = if patch_bw >= 64u32 { 0u64 } else { pe >> patch_bw.to_u64() }
+                    c_pat = pe & patch_mask
+                }
+                actual_gap += c_gap
+                current_patch = c_pat
+                has_patch = true
+            }
+
+            let idx: u64 = 0u64
+            while idx < run_len {
+                let v: u64 = raw_vals[idx]
+                if has_patch && idx == actual_gap {
+                    if val_bw >= 64u32 {
+                        fail .InvalidRleStream
+                    }
+                    let pv: i64 = (v | (current_patch << val_bw.to_u64())).to_i64()
+                    out[written + idx] = wrapping_add_i64(pv, base).to_i32()
+                    patch_idx += 1u64
+                    if patch_idx < pll {
+                        let pe: u64 = patches[patch_idx]
+                        let c_gap: u64 = if patch_bw >= 64u32 { 0u64 } else { pe >> patch_bw.to_u64() }
+                        let c_pat: u64 = pe & patch_mask
+                        let next_gap: u64 = 0u64
+                        while c_gap == 255u64 && c_pat == 0u64 {
+                            next_gap += 255u64
+                            patch_idx += 1u64
+                            if patch_idx >= pll {
+                                fail .InvalidRleStream
+                            }
+                            let pe2: u64 = patches[patch_idx]
+                            c_gap = if patch_bw >= 64u32 { 0u64 } else { pe2 >> patch_bw.to_u64() }
+                            c_pat = pe2 & patch_mask
+                        }
+                        actual_gap = idx + next_gap + c_gap
+                        current_patch = c_pat
+                    } else {
+                        has_patch = false
+                    }
+                } else {
+                    out[written + idx] = wrapping_add_i64(v.to_i64(), base).to_i32()
+                }
+                idx += 1u64
+            }
+            written += run_len
+        } else {
+            // DELTA
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let second: u8 = stream[pos]
+            pos += 1u64
+            let enc_delta_bw: u8 = (header >> 1u8) & 0x1Fu8
+            let delta_bw: u32 = if enc_delta_bw == 0u8 { 0u32 } else { rle_v2_decode_bit_width(enc_delta_bw) }
+            let run_len: u64 = ((((header & 1u8).to_u64()) << 8u64) | second.to_u64()) + 1u64
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let raw_base: u64 = read_rle_varint_u64(stream, mut pos)?
+            let base_val: i64 = (if signed { zigzag_decode_u32(raw_base.to_u32()) } else { raw_base.to_i32() }).to_i64()
+            let delta_base: i64 = zigzag_decode_u64(read_rle_varint_u64(stream, mut pos)?)
+
+            out[written] = base_val.to_i32()
+            if delta_bw == 0u32 {
+                let acc: i64 = base_val
+                let k: u64 = 1u64
+                while k < run_len {
+                    acc = checked_add_i64(acc, delta_base)?
+                    if acc < std.i32.MIN.to_i64() || acc > std.i32.MAX.to_i64() {
+                        fail .IntegerOverflow
+                    }
+                    out[written + k] = acc.to_i32()
+                    k += 1u64
+                }
+            } else {
+                if run_len < 2u64 {
+                    fail .InvalidRleStream
+                }
+                let second_val: i64 = checked_add_i64(base_val, delta_base)?
+                if second_val < std.i32.MIN.to_i64() || second_val > std.i32.MAX.to_i64() {
+                    fail .IntegerOverflow
+                }
+                out[written + 1u64] = second_val.to_i32()
+                let rem_deltas: u64 = run_len - 2u64
+                if rem_deltas > 0u64 {
+                    let deltas_buf: [u64; 512] = [0u64; 512]
+                    unpack_ints_u64_into(stream, mut pos, rem_deltas, delta_bw, mut deltas_buf, 0u64)?
+                    let acc: i64 = second_val
+                    let k: u64 = 0u64
+                    if delta_base >= 0i64 {
+                        while k < rem_deltas {
+                            acc = checked_add_i64(acc, deltas_buf[k].to_i64())?
+                            if acc < std.i32.MIN.to_i64() || acc > std.i32.MAX.to_i64() {
+                                fail .IntegerOverflow
+                            }
+                            out[written + 2u64 + k] = acc.to_i32()
+                            k += 1u64
+                        }
+                    } else {
+                        while k < rem_deltas {
+                            acc = checked_sub_i64(acc, deltas_buf[k].to_i64())?
+                            if acc < std.i32.MIN.to_i64() || acc > std.i32.MAX.to_i64() {
+                                fail .IntegerOverflow
+                            }
+                            out[written + 2u64 + k] = acc.to_i32()
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+            written += run_len
+        }
+    }
+    pos
+}
+
+/// Decode `count` signed `i16` integers from an ORC RLE v2 stream directly into `out[0..count]`.
+pub fn decode_rle_v2_i16_into(
+    stream: [u8],
+    count: u64,
+    signed: bool,
+    mut out: [i16],
+) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+
+    while written < count {
+        if pos >= n {
+            fail .InvalidRleStream
+        }
+        let header: u8 = stream[pos]
+        pos += 1u64
+        let enc_type: u8 = (header >> 6u8) & 0x03u8
+
+        if enc_type == 0u8 {
+            let byte_width: u64 = (((header >> 3u8) & 0x07u8).to_u64()) + 1u64
+            if byte_width > 2u64 {
+                fail .InvalidRleStream
+            }
+            let run_len: u64 = ((header & 0x07u8).to_u64()) + RLE_V2_SHORT_REPEAT_MIN
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let raw: u64 = read_be_u64(stream, mut pos, byte_width)?
+            let val: i16 = if signed { zigzag_decode_u16(raw.to_u16()) } else { raw.to_i16() }
+            let k: u64 = 0u64
+            while k < run_len {
+                out[written + k] = val
+                k += 1u64
+            }
+            written += run_len
+        } else if enc_type == 1u8 {
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let second: u8 = stream[pos]
+            pos += 1u64
+            let bit_width: u32 = rle_v2_decode_bit_width((header >> 1u8) & 0x1Fu8)
+            if bit_width > 16u32 {
+                fail .InvalidRleStream
+            }
+            let run_len: u64 = ((((header & 1u8).to_u64()) << 8u64) | second.to_u64()) + 1u64
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let tmp: [u64; 512] = [0u64; 512]
+            unpack_ints_u64_into(stream, mut pos, run_len, bit_width, mut tmp, 0u64)?
+            let k: u64 = 0u64
+            if signed {
+                while k < run_len {
+                    out[written + k] = zigzag_decode_u16(tmp[k].to_u16())
+                    k += 1u64
+                }
+            } else {
+                while k < run_len {
+                    out[written + k] = tmp[k].to_i16()
+                    k += 1u64
+                }
+            }
+            written += run_len
+        } else {
+            // Rewind header and decode single run through i32 scratch buffer (max 512 elems)
+            let tmp32: [i32; 512] = [0i32; 512]
+            let sub_pos: u64 = pos - 1u64
+            // Read just one run by inspecting run_len from header + second byte
+            if pos >= n {
+                fail .InvalidRleStream
+            }
+            let run_len: u64 = ((((header & 1u8).to_u64()) << 8u64) | stream[pos].to_u64()) + 1u64
+            if written + run_len > count {
+                fail .InvalidRleStream
+            }
+            let consumed: u64 = decode_rle_v2_i32_into(stream[sub_pos..n], run_len, signed, mut tmp32)?
+            pos = sub_pos + consumed
+            let k: u64 = 0u64
+            while k < run_len {
+                out[written + k] = tmp32[k].to_i16()
+                k += 1u64
+            }
+            written += run_len
+        }
+    }
+    pos
+}
+
+// ---------------------------------------------------------------------------
+// 6. Integer RLE v2 Encoders (ShortRepeat, Direct, PatchedBase, Delta)
+// ---------------------------------------------------------------------------
+
+priv fn write_be_u64(mut out: std.bytes.Bytes, value: u64, byte_width: u64) {
+    let k: u64 = byte_width
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(((value >> (k * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+/// Pack `values[0..count]` MSB-first at `bit_width` (`1..=64`) into `out`.
+@overflow(wrap)
+pub fn pack_ints_u64(values: [u64], count: u64, bit_width: u32, mut out: std.bytes.Bytes) {
+    if count == 0u64 {
+        return
+    }
+    if bit_width == 8u32 {
+        let i: u64 = 0u64
+        while i < count {
+            out.push_byte((values[i] & 0xFFu64).to_u8())
+            i += 1u64
+        }
+        return
+    }
+    if bit_width == 16u32 {
+        let i: u64 = 0u64
+        while i < count {
+            let v: u64 = values[i]
+            out.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+            out.push_byte((v & 0xFFu64).to_u8())
+            i += 1u64
+        }
+        return
+    }
+    if bit_width == 32u32 {
+        let i: u64 = 0u64
+        while i < count {
+            out.push_u32_be(values[i].to_u32())
+            i += 1u64
+        }
+        return
+    }
+    if bit_width == 64u32 {
+        let i: u64 = 0u64
+        while i < count {
+            out.push_u64_be(values[i])
+            i += 1u64
+        }
+        return
+    }
+    if (bit_width & 7u32) == 0u32 {
+        let nbytes: u64 = (bit_width >> 3u32).to_u64()
+        let i: u64 = 0u64
+        while i < count {
+            write_be_u64(mut out, values[i], nbytes)
+            i += 1u64
+        }
+        return
+    }
+
+    // General MSB-first packer (1..=63 bits)
+    let bits_left: u32 = 8u32
+    let current_byte: u8 = 0u8
+    let i: u64 = 0u64
+    while i < count {
+        let val: u64 = values[i]
+        let to_write: u32 = bit_width
+        while to_write > bits_left {
+            let shift: u32 = to_write - bits_left
+            let bits: u8 = ((val >> shift.to_u64()) & 0xFFu64).to_u8()
+            current_byte = current_byte | bits
+            to_write -= bits_left
+            out.push_byte(current_byte)
+            current_byte = 0u8
+            bits_left = 8u32
+        }
+        bits_left -= to_write
+        let mask: u64 = (1u64 << to_write.to_u64()) - 1u64
+        let bits: u8 = (((val & mask) << bits_left.to_u64()) & 0xFFu64).to_u8()
+        current_byte = current_byte | bits
+        if bits_left == 0u32 {
+            out.push_byte(current_byte)
+            current_byte = 0u8
+            bits_left = 8u32
+        }
+        i += 1u64
+    }
+    if bits_left != 8u32 {
+        out.push_byte(current_byte)
+    }
+}
+
+/// Emit an RLE v2 `SHORT_REPEAT` run (`3 <= count <= 10`).
+pub fn write_rle_v2_short_repeat(
+    mut out: std.bytes.Bytes,
+    value: i64,
+    count: u64,
+    signed: bool,
+) {
+    let enc: u64 = if signed { zigzag_encode_i64(value) } else { value.to_u64() }
+    let bits: u32 = bits_used_u64(enc)
+    let byte_size: u64 = if bits == 0u32 { 1u64 } else { div_ceil_u64(bits.to_u64(), 8u64) }
+    let header: u8 = (((byte_size - 1u64) << 3u64) | (count - RLE_V2_SHORT_REPEAT_MIN)).to_u8()
+    out.push_byte(header)
+    write_be_u64(mut out, enc, byte_size)
+}
+
+/// Emit an RLE v2 `DIRECT` run (`1 <= count <= 512`) from pre-zigzag-encoded unsigned `u64` values.
+pub fn write_rle_v2_direct_raw(mut out: std.bytes.Bytes, encoded_vals: [u64], count: u64) {
+    let max_bits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let b: u32 = bits_used_u64(encoded_vals[i])
+        if b > max_bits {
+            max_bits = b
+        }
+        i += 1u64
+    }
+    let bw: u32 = rle_v2_closest_aligned_bits(max_bits)
+    let enc_bw: u8 = rle_v2_encode_bit_width(bw)
+    let enc_len: u64 = count - 1u64
+    let h1: u8 = 0x40u8 | (enc_bw << 1u8) | ((enc_len >> 8u64) & 1u64).to_u8()
+    let h2: u8 = (enc_len & 0xFFu64).to_u8()
+    out.push_byte(h1)
+    out.push_byte(h2)
+    pack_ints_u64(encoded_vals, count, bw, mut out)
+}
+
+/// Emit an RLE v2 `DELTA` fixed-delta run (`1 <= count <= 512`).
+pub fn write_rle_v2_fixed_delta(
+    mut out: std.bytes.Bytes,
+    base_value: i64,
+    fixed_delta: i64,
+    count: u64,
+    signed: bool,
+) {
+    let enc_len: u64 = count - 1u64
+    let h1: u8 = 0xC0u8 | ((enc_len >> 8u64) & 1u64).to_u8()
+    let h2: u8 = (enc_len & 0xFFu64).to_u8()
+    out.push_byte(h1)
+    out.push_byte(h2)
+    write_rle_varint_i64(mut out, base_value, signed)
+    write_rle_varint_i64(mut out, fixed_delta, true)
+}
+
+/// Emit an RLE v2 `DELTA` varying-delta run (`count = subsequent_count + 2`, `max_delta > 0`).
+pub fn write_rle_v2_varying_delta(
+    mut out: std.bytes.Bytes,
+    base_value: i64,
+    first_delta: i64,
+    max_delta: u64,
+    subsequent_deltas: [u64],
+    subsequent_count: u64,
+    signed: bool,
+) {
+    let raw_bw: u32 = rle_v2_closest_aligned_bits(bits_used_u64(max_delta))
+    let bw: u32 = if raw_bw == 1u32 { 2u32 } else { raw_bw }
+    let enc_bw: u8 = rle_v2_encode_bit_width(bw)
+    let enc_len: u64 = (subsequent_count + 2u64) - 1u64
+    let h1: u8 = 0xC0u8 | (enc_bw << 1u8) | ((enc_len >> 8u64) & 1u64).to_u8()
+    let h2: u8 = (enc_len & 0xFFu64).to_u8()
+    out.push_byte(h1)
+    out.push_byte(h2)
+    write_rle_varint_i64(mut out, base_value, signed)
+    write_rle_varint_i64(mut out, first_delta, true)
+    pack_ints_u64(subsequent_deltas, subsequent_count, bw, mut out)
+}
+
+/// Emit an RLE v2 `PATCHED_BASE` run from base-reduced non-negative literals (`1 <= count <= 512`).
+pub fn write_rle_v2_patched_base(
+    mut out: std.bytes.Bytes,
+    mut base_reduced: [u64],
+    count: u64,
+    base: i64,
+    brl_100p_bw: u32,
+    brl_95p_bw: u32,
+    signed: bool,
+) {
+    let raw_patch_bw: u32 = rle_v2_closest_fixed_bits(brl_100p_bw - brl_95p_bw)
+    let patch_bw: u32 = if raw_patch_bw == 64u32 { 56u32 } else { raw_patch_bw }
+    let data_bw: u32 = if raw_patch_bw == 64u32 { 8u32 } else { rle_v2_closest_fixed_bits(brl_95p_bw) }
+    let max_data_mask: u64 = (1u64 << data_bw.to_u64()) - 1u64
+    let jump_patch: u64 = 255u64 << patch_bw.to_u64()
+
+    let patches: [u64; 32] = [0u64; 32]
+    let patch_count: u64 = 0u64
+    let last_idx: u64 = 0u64
+    let max_gap: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let lit: u64 = base_reduced[i]
+        if lit > max_data_mask {
+            let patch_bits: u64 = lit >> data_bw.to_u64()
+            let gap: u64 = i - last_idx
+            let adj_gap: u64 = gap
+            if gap == 511u64 {
+                max_gap = 255u64
+                if patch_count + 3u64 > 31u64 {
+                    break
+                }
+                patches[patch_count] = jump_patch
+                patches[patch_count + 1u64] = jump_patch
+                patch_count += 2u64
+                adj_gap = 1u64
+            } else if gap > 255u64 {
+                max_gap = 255u64
+                if patch_count + 2u64 > 31u64 {
+                    break
+                }
+                patches[patch_count] = jump_patch
+                patch_count += 1u64
+                adj_gap = gap - 255u64
+            } else {
+                if gap > max_gap {
+                    max_gap = gap
+                }
+                if patch_count + 1u64 > 31u64 {
+                    break
+                }
+            }
+            patches[patch_count] = patch_bits | (adj_gap << patch_bw.to_u64())
+            patch_count += 1u64
+            last_idx = i
+            base_reduced[i] = lit & max_data_mask
+        }
+        i += 1u64
+    }
+
+    let pgw: u32 = if max_gap == 0u64 { 1u32 } else { bits_used_u64(max_gap) }
+    let base_abs: u64 = abs_i64_to_u64(base)
+    let base_bits: u32 = if signed {
+        rle_v2_closest_fixed_bits(bits_used_u64(base_abs) + 1u32)
+    } else {
+        rle_v2_closest_fixed_bits(bits_used_u64(base_abs))
+    }
+    let base_bw: u64 = div_ceil_u64(base_bits.to_u64(), 8u64)
+    let base_bw_clamped: u64 = if base_bw == 0u64 { 1u64 } else { base_bw }
+    let encoded_base: u64 = if signed { signed_msb_encode_i64(base, base_bw_clamped) } else { base.to_u64() }
+
+    let enc_bw: u8 = rle_v2_encode_bit_width(data_bw)
+    let enc_len: u64 = count - 1u64
+    let h1: u8 = 0x80u8 | (enc_bw << 1u8) | ((enc_len >> 8u64) & 1u64).to_u8()
+    let h2: u8 = (enc_len & 0xFFu64).to_u8()
+    let h3: u8 = (((base_bw_clamped - 1u64) << 5u64).to_u8()) | rle_v2_encode_bit_width(patch_bw)
+    let h4: u8 = (((pgw - 1u32) << 5u32).to_u8()) | patch_count.to_u8()
+
+    out.push_byte(h1)
+    out.push_byte(h2)
+    out.push_byte(h3)
+    out.push_byte(h4)
+    write_be_u64(mut out, encoded_base, base_bw_clamped)
+    pack_ints_u64(base_reduced, count, data_bw, mut out)
+    pack_ints_u64(patches, patch_count, rle_v2_closest_fixed_bits(pgw + patch_bw), mut out)
+}
+
+priv fn percentile_bits_u64(vals: [u64], count: u64, pct_num: u64) -> u32 {
+    // pct_num in 0..=100 (e.g. 90, 95, 100)
+    let hist: [u64; 32] = [0u64; 32]
+    let i: u64 = 0u64
+    while i < count {
+        let code: u64 = rle_v2_encode_bit_width(bits_used_u64(vals[i])).to_u64()
+        hist[code] += 1u64
+        i += 1u64
+    }
+    let drop: u64 = ((100u64 - pct_num) * count) / 100u64
+    let rem: u64 = drop
+    let k: u64 = 32u64
+    while k > 0u64 {
+        k -= 1u64
+        if rem >= hist[k] {
+            rem -= hist[k]
+        } else {
+            return rle_v2_decode_bit_width(k.to_u8())
+        }
+    }
+    1u32
+}
+
+priv fn flush_rle_v2_variable_run(
+    mut out: std.bytes.Bytes,
+    lits: [i64],
+    count: u64,
+    signed: bool,
+) {
+    let zz: [u64; 512] = [0u64; 512]
+    if count <= RLE_V2_SHORT_REPEAT_MIN {
+        let i: u64 = 0u64
+        while i < count {
+            zz[i] = if signed { zigzag_encode_i64(lits[i]) } else { lits[i].to_u64() }
+            i += 1u64
+        }
+        write_rle_v2_direct_raw(mut out, zz, count)
+        return
+    }
+
+    // Check monotonic / fixed delta / range
+    let min_v: i64 = lits[0u64]
+    let max_v: i64 = lits[0u64]
+    let first_delta_opt: Option<i64> = try_sub_i64(lits[1u64], lits[0u64])
+    let first_delta_ok: bool = first_delta_opt.is_some()
+    let first_delta: i64 = first_delta_opt ?? 0i64
+    let is_inc: bool = first_delta_ok && first_delta > 0i64
+    let is_dec: bool = first_delta_ok && first_delta < 0i64
+    let is_fixed: bool = first_delta_ok
+    let max_delta: u64 = 0u64
+    let adj_deltas: [u64; 512] = [0u64; 512]
+
+    if lits[1u64] < min_v { min_v = lits[1u64] }
+    if lits[1u64] > max_v { max_v = lits[1u64] }
+
+    let idx: u64 = 2u64
+    while idx < count {
+        let cur: i64 = lits[idx]
+        let prev: i64 = lits[idx - 1u64]
+        if cur < min_v { min_v = cur }
+        if cur > max_v { max_v = cur }
+        match try_sub_i64(cur, prev) {
+            .None => {
+                is_inc = false
+                is_dec = false
+                is_fixed = false
+            }
+            .Some(d) => {
+                if d < 0i64 { is_inc = false }
+                if d > 0i64 { is_dec = false }
+                if d != first_delta { is_fixed = false }
+                let abs_d: u64 = abs_i64_to_u64(d)
+                adj_deltas[idx - 2u64] = abs_d
+                if abs_d > max_delta {
+                    max_delta = abs_d
+                }
+            }
+        }
+        idx += 1u64
+    }
+
+    let range_ok: bool = try_sub_i64(max_v, min_v).is_some()
+
+    if range_ok && is_fixed {
+        write_rle_v2_fixed_delta(mut out, lits[0u64], first_delta, count, signed)
+        return
+    }
+    if range_ok && first_delta != 0i64 && (is_inc || is_dec) && max_delta > 0u64 {
+        write_rle_v2_varying_delta(mut out, lits[0u64], first_delta, max_delta, adj_deltas, count - 2u64, signed)
+        return
+    }
+
+    let k: u64 = 0u64
+    while k < count {
+        zz[k] = if signed { zigzag_encode_i64(lits[k]) } else { lits[k].to_u64() }
+        k += 1u64
+    }
+
+    // Check if PatchedBase beats Direct
+    let base_limit: i64 = 72_057_594_037_927_936i64 // 1 << 56
+    let min_abs_ok: bool = min_v > -base_limit && min_v < base_limit
+    if range_ok && min_abs_ok {
+        let p90: u32 = percentile_bits_u64(zz, count, 90u64)
+        let p100: u32 = percentile_bits_u64(zz, count, 100u64)
+        if p100 > p90 + 1u32 {
+            let brl: [u64; 512] = [0u64; 512]
+            let max_brl: u64 = 0u64
+            let m: u64 = 0u64
+            while m < count {
+                let d: u64 = (lits[m] - min_v).to_u64()
+                brl[m] = d
+                if d > max_brl { max_brl = d }
+                m += 1u64
+            }
+            let brl_100: u32 = bits_used_u64(max_brl)
+            let brl_95: u32 = percentile_bits_u64(brl, count, 95u64)
+            if brl_100 > brl_95 && brl_95 < 64u32 {
+                // Verify outlier count <= 26 (fits 5-bit patch_list_length with margin for jump patches)
+                let mask: u64 = (1u64 << rle_v2_closest_fixed_bits(brl_95).to_u64()) - 1u64
+                let outliers: u64 = 0u64
+                let q: u64 = 0u64
+                while q < count {
+                    if brl[q] > mask { outliers += 1u64 }
+                    q += 1u64
+                }
+                if outliers > 0u64 && outliers <= 25u64 {
+                    write_rle_v2_patched_base(mut out, mut brl, count, min_v, brl_100, brl_95, signed)
+                    return
+                }
+            }
+        }
+    }
+
+    write_rle_v2_direct_raw(mut out, zz, count)
+}
+
+/// Encode `i64` values using adaptive Apache ORC Integer RLE v2
+/// (choosing automatically among ShortRepeat, Fixed Delta, Varying Delta, PatchedBase, and Direct).
+pub fn encode_rle_v2_i64(values: [i64], signed: bool, mut out: std.bytes.Bytes) {
+    let n: u64 = values.len()
+    if n == 0u64 {
+        return
+    }
+    let lits: [i64; 512] = [0i64; 512]
+    // state: 0 = Empty, 1 = One, 2 = FixedRun, 3 = VariableRun
+    let state: u8 = 0u8
+    let fixed_val: i64 = 0i64
+    let fixed_cnt: u64 = 0u64
+    let lit_cnt: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let v: i64 = values[i]
+        if state == 0u8 {
+            fixed_val = v
+            state = 1u8
+        } else if state == 1u8 {
+            if v == fixed_val {
+                fixed_cnt = 2u64
+                state = 2u8
+            } else {
+                lits[0u64] = fixed_val
+                lits[1u64] = v
+                lit_cnt = 2u64
+                state = 3u8
+            }
+        } else if state == 2u8 {
+            if v == fixed_val {
+                fixed_cnt += 1u64
+                if fixed_cnt == RLE_V2_MAX_RUN_LENGTH {
+                    write_rle_v2_fixed_delta(mut out, fixed_val, 0i64, fixed_cnt, signed)
+                    state = 0u8
+                }
+            } else if fixed_cnt == 2u64 {
+                lits[0u64] = fixed_val
+                lits[1u64] = fixed_val
+                lits[2u64] = v
+                lit_cnt = 3u64
+                state = 3u8
+            } else if fixed_cnt <= RLE_V2_SHORT_REPEAT_MAX {
+                write_rle_v2_short_repeat(mut out, fixed_val, fixed_cnt, signed)
+                fixed_val = v
+                state = 1u8
+            } else {
+                write_rle_v2_fixed_delta(mut out, fixed_val, 0i64, fixed_cnt, signed)
+                fixed_val = v
+                state = 1u8
+            }
+        } else {
+            let last: i64 = lits[lit_cnt - 1u64]
+            let second_last: i64 = lits[lit_cnt - 2u64]
+            if v == last && v == second_last {
+                let flush_cnt: u64 = lit_cnt - 2u64
+                if flush_cnt > 0u64 {
+                    flush_rle_v2_variable_run(mut out, lits, flush_cnt, signed)
+                }
+                fixed_val = v
+                fixed_cnt = 3u64
+                state = 2u8
+            } else {
+                lits[lit_cnt] = v
+                lit_cnt += 1u64
+                if lit_cnt == RLE_V2_MAX_RUN_LENGTH {
+                    flush_rle_v2_variable_run(mut out, lits, lit_cnt, signed)
+                    state = 0u8
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if state == 1u8 {
+        let zz: [u64; 1] = [if signed { zigzag_encode_i64(fixed_val) } else { fixed_val.to_u64() }]
+        write_rle_v2_direct_raw(mut out, zz, 1u64)
+    } else if state == 2u8 {
+        if fixed_cnt == 2u64 {
+            let z: u64 = if signed { zigzag_encode_i64(fixed_val) } else { fixed_val.to_u64() }
+            let zz: [u64; 2] = [z, z]
+            write_rle_v2_direct_raw(mut out, zz, 2u64)
+        } else if fixed_cnt <= RLE_V2_SHORT_REPEAT_MAX {
+            write_rle_v2_short_repeat(mut out, fixed_val, fixed_cnt, signed)
+        } else {
+            write_rle_v2_fixed_delta(mut out, fixed_val, 0i64, fixed_cnt, signed)
+        }
+    } else if state == 3u8 {
+        flush_rle_v2_variable_run(mut out, lits, lit_cnt, signed)
+    }
+}
+
+/// Encode `i32` values using ORC Integer RLE v2 (using 32-bit zigzag for signed values).
+pub fn encode_rle_v2_i32(values: [i32], signed: bool, mut out: std.bytes.Bytes) {
+    let n: u64 = values.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let chunk: u64 = if n - pos > RLE_V2_MAX_RUN_LENGTH { RLE_V2_MAX_RUN_LENGTH } else { n - pos }
+        // Fast check for constant run
+        let all_eq: bool = true
+        let first: i32 = values[pos]
+        let k: u64 = 1u64
+        while k < chunk {
+            if values[pos + k] != first {
+                all_eq = false
+                break
+            }
+            k += 1u64
+        }
+        if all_eq && chunk >= RLE_V2_SHORT_REPEAT_MIN && chunk <= RLE_V2_SHORT_REPEAT_MAX {
+            let enc: u64 = if signed { zigzag_encode_i32(first).to_u64() } else { first.to_u32().to_u64() }
+            let bits: u32 = bits_used_u64(enc)
+            let bsz: u64 = if bits == 0u32 { 1u64 } else { div_ceil_u64(bits.to_u64(), 8u64) }
+            out.push_byte((((bsz - 1u64) << 3u64) | (chunk - RLE_V2_SHORT_REPEAT_MIN)).to_u8())
+            write_be_u64(mut out, enc, bsz)
+        } else if all_eq && chunk > RLE_V2_SHORT_REPEAT_MAX {
+            let enc_len: u64 = chunk - 1u64
+            out.push_byte(0xC0u8 | ((enc_len >> 8u64) & 1u64).to_u8())
+            out.push_byte((enc_len & 0xFFu64).to_u8())
+            let base_raw: u64 = if signed { zigzag_encode_i32(first).to_u64() } else { first.to_u32().to_u64() }
+            proto_write_varint(mut out, base_raw)
+            proto_write_varint(mut out, 0u64)
+        } else {
+            let zz: [u64; 512] = [0u64; 512]
+            let j: u64 = 0u64
+            while j < chunk {
+                let v: i32 = values[pos + j]
+                zz[j] = if signed { zigzag_encode_i32(v).to_u64() } else { v.to_u32().to_u64() }
+                j += 1u64
+            }
+            write_rle_v2_direct_raw(mut out, zz, chunk)
+        }
+        pos += chunk
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. IEEE-754 Float (`f32` LE) & Double (`f64` LE) Zero-Alloc Decoders
+// ---------------------------------------------------------------------------
+
+/// Decode `count` little-endian `f32` values directly into `out[0..count]` with 0 allocations.
+pub fn decode_f32_le_into(stream: [u8], count: u64, mut out: [f32]) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let needed: u64 = checked_mul_u64(count, 4u64)?
+    if needed > stream.len() {
+        fail .Truncated { needed, available: stream.len() }
+    }
+    let i: u64 = 0u64
+    while i < count {
+        out[i] = std.f32.from_bits(std.bytes.load_u32_le(stream, i * 4u64))
+        i += 1u64
+    }
+    needed
+}
+
+/// Decode `count` little-endian `f64` values directly into `out[0..count]` with 0 allocations.
+pub fn decode_f64_le_into(stream: [u8], count: u64, mut out: [f64]) -> u64 fails { OrcError } {
+    if out.len() < count {
+        fail .BufferTooSmall { needed: count, provided: out.len() }
+    }
+    let needed: u64 = checked_mul_u64(count, 8u64)?
+    if needed > stream.len() {
+        fail .Truncated { needed, available: stream.len() }
+    }
+    let i: u64 = 0u64
+    while i < count {
+        out[i] = std.f64.from_bits(std.bytes.load_u64_le(stream, i * 8u64))
+        i += 1u64
+    }
+    needed
+}
+
+// ---------------------------------------------------------------------------
+// 8. ORC Timestamp Codec (Epoch 2015-01-01 + Nanos Multiplier + ORC-763)
+// ---------------------------------------------------------------------------
+
+/// Decoded ORC timestamp as seconds since Unix epoch (`1970-01-01 00:00:00`) + sub-second nanos (`0..999_999_999`).
+@derive(Copy, Eq, Show)
+pub struct OrcTimestamp {
+    pub seconds: i64
+    pub nanos: u32
+}
+
+priv fn pow10_u64(exp: u32) -> u64 {
+    match exp {
+        0u32 => 1u64,
+        1u32 => 10u64,
+        2u32 => 100u64,
+        3u32 => 1_000u64,
+        4u32 => 10_000u64,
+        5u32 => 100_000u64,
+        6u32 => 1_000_000u64,
+        7u32 => 10_000_000u64,
+        8u32 => 100_000_000u64,
+        _ => 1_000_000_000u64,
+    }
+}
+
+/// Decode ORC `(seconds_since_orc_epoch, encoded_nanos)` pair into `OrcTimestamp` (handling ORC-763).
+pub fn decode_orc_timestamp(
+    base_seconds: i64,
+    seconds_since_base: i64,
+    encoded_nanos: u64,
+) -> OrcTimestamp fails { OrcError } {
+    let zeros: u32 = (encoded_nanos & 7u64).to_u32()
+    let mantissa: u64 = encoded_nanos >> 3u64
+    let nanos: u64 = if zeros == 0u32 {
+        mantissa
+    } else {
+        checked_mul_u64(mantissa, pow10_u64(zeros + 1u32))?
+    }
+    if nanos >= 1_000_000_000u64 {
+        fail .InvalidTimestamp
+    }
+    let sec_epoch: i64 = checked_add_i64(seconds_since_base, base_seconds)?
+    // ORC-763 adjustment for timestamps before Unix epoch with nanos > 999_999
+    let adj_sec: i64 = if sec_epoch < 0i64 && nanos > 999_999u64 {
+        checked_sub_i64(sec_epoch, 1i64)?
+    } else {
+        sec_epoch
+    }
+    OrcTimestamp { seconds: adj_sec, nanos: nanos.to_u32() }
+}
+
+/// Encode `OrcTimestamp` into ORC `(seconds_since_base, encoded_nanos)` pair (checking ORC-763 gap).
+pub fn encode_orc_timestamp(base_seconds: i64, ts: OrcTimestamp) -> (i64, u64) fails { OrcError } {
+    let nanos: u64 = ts.nanos.to_u64()
+    if nanos >= 1_000_000_000u64 {
+        fail .InvalidTimestamp
+    }
+    if ts.seconds == -1i64 && nanos > 999_999u64 {
+        fail .InvalidTimestamp
+    }
+    let sec: i64 = if ts.seconds < 0i64 && nanos > 999_999u64 {
+        checked_add_i64(ts.seconds, 1i64)?
+    } else {
+        ts.seconds
+    }
+    let sec_rel: i64 = checked_sub_i64(sec, base_seconds)?
+    let enc_nanos: u64 = if nanos == 0u64 {
+        0u64
+    } else if (nanos % 100u64) != 0u64 {
+        nanos << 3u64
+    } else {
+        let m: u64 = nanos / 100u64
+        let trailing: u64 = 1u64
+        while (m % 10u64) == 0u64 && trailing < 7u64 {
+            m = m / 10u64
+            trailing += 1u64
+        }
+        (m << 3u64) | trailing
+    }
+    (sec_rel, enc_nanos)
+}
+
+// ---------------------------------------------------------------------------
+// 9. ORC 128-bit Decimal Codec (Two's Complement `(hi: i64, lo: u64)` + Scale)
+// ---------------------------------------------------------------------------
+
+/// Signed 128-bit ORC decimal value stored in two's complement (`hi * 2^64 + lo`) with scale.
+@derive(Copy, Eq, Show)
+pub struct OrcDecimal {
+    pub hi: i64
+    pub lo: u64
+    pub scale: i32
+}
+
+@inline(always)
+pub fn OrcDecimal.from_i64(value: i64, scale: i32) -> OrcDecimal {
+    let hi: i64 = if value < 0i64 { -1i64 } else { 0i64 }
+    OrcDecimal { hi, lo: value.to_u64(), scale }
+}
+
+/// Read one unbounded zigzag-encoded signed 128-bit varint from `data` at `pos`.
+@overflow(wrap)
+pub fn read_decimal_varint_i128(data: [u8], mut pos: u64) -> (i64, u64) fails { OrcError } {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let shift: u64 = 0u64
+    let n: u64 = data.len()
+    loop {
+        if pos >= n || shift >= 128u64 {
+            fail .InvalidDecimal
+        }
+        let b: u8 = data[pos]
+        pos += 1u64
+        let chunk: u64 = (b & 0x7Fu8).to_u64()
+        if shift < 64u64 {
+            lo = lo | (chunk << shift)
+            if shift + 7u64 > 64u64 {
+                hi = hi | (chunk >> (64u64 - shift))
+            }
+        } else {
+            let hshift: u64 = shift - 64u64
+            if hshift == 63u64 && (chunk & 0xFEu64) != 0u64 {
+                fail .InvalidDecimal
+            }
+            hi = hi | (chunk << hshift)
+        }
+        if (b & 0x80u8) == 0u8 {
+            break
+        }
+        shift += 7u64
+    }
+    // 128-bit zigzag decode: (u >> 1) ^ -(u & 1)
+    let sign_mask: u64 = 0u64 - (lo & 1u64)
+    let new_lo: u64 = ((lo >> 1u64) | ((hi & 1u64) << 63u64)) ^ sign_mask
+    let new_hi: u64 = (hi >> 1u64) ^ sign_mask
+    (new_hi.to_i64(), new_lo)
+}
+
+/// Write a signed 128-bit integer `(hi, lo)` as an ORC zigzag varint into `out`.
+@overflow(wrap)
+pub fn write_decimal_varint_i128(mut out: std.bytes.Bytes, hi: i64, lo: u64) {
+    let sign_mask: u64 = (hi >> 63i64).to_u64()
+    let z_hi: u64 = ((hi.to_u64() << 1u64) | (lo >> 63u64)) ^ sign_mask
+    let z_lo: u64 = (lo << 1u64) ^ sign_mask
+
+    let cur_lo: u64 = z_lo
+    let cur_hi: u64 = z_hi
+    loop {
+        let low7: u8 = (cur_lo & 0x7Fu64).to_u8()
+        let next_lo: u64 = (cur_lo >> 7u64) | ((cur_hi & 0x7Fu64) << 57u64)
+        let next_hi: u64 = cur_hi >> 7u64
+        if next_lo == 0u64 && next_hi == 0u64 {
+            out.push_byte(low7)
+            break
+        }
+        out.push_byte(low7 | 0x80u8)
+        cur_lo = next_lo
+        cur_hi = next_hi
+    }
+}
+
+@overflow(wrap)
+priv fn u128_mul_10(hi: u64, lo: u64) -> (u64, u64) fails { OrcError } {
+    // Multiply (hi, lo) by 10 using shifts: x * 8 + x * 2
+    if (hi >> 60u64) != 0u64 {
+        fail .InvalidDecimal
+    }
+    let lo8: u64 = lo << 3u64
+    let hi8: u64 = (hi << 3u64) | (lo >> 61u64)
+    let lo2: u64 = lo << 1u64
+    let hi2: u64 = (hi << 1u64) | (lo >> 63u64)
+    let sum_lo: u64 = lo8 + lo2
+    let carry: u64 = if sum_lo < lo8 { 1u64 } else { 0u64 }
+    let sum_hi: u64 = hi8 + hi2 + carry
+    if sum_hi < hi8 {
+        fail .InvalidDecimal
+    }
+    (sum_hi, sum_lo)
+}
+
+@overflow(wrap)
+priv fn u128_div_10(hi: u64, lo: u64) -> (u64, u64) {
+    // Long division by 10 over two 64-bit limbs (split lo into two 32-bit halves)
+    let q_hi: u64 = hi / 10u64
+    let r_hi: u64 = hi % 10u64
+    let lo_hi32: u64 = (r_hi << 32u64) | (lo >> 32u64)
+    let q_lo_hi: u64 = lo_hi32 / 10u64
+    let r_mid: u64 = lo_hi32 % 10u64
+    let lo_lo32: u64 = (r_mid << 32u64) | (lo & 0xFFFF_FFFFu64)
+    let q_lo_lo: u64 = lo_lo32 / 10u64
+    (q_hi, (q_lo_hi << 32u64) | q_lo_lo)
+}
+
+/// Rescale an `OrcDecimal` from `varying_scale` to `target_scale` (matching Apache ORC scale repair).
+@overflow(wrap)
+pub fn repair_decimal_scale(dec: OrcDecimal, target_scale: i32) -> OrcDecimal fails { OrcError } {
+    if dec.scale == target_scale {
+        return dec
+    }
+    let neg: bool = dec.hi < 0i64
+    let mag_lo: u64 = if neg { 0u64 - dec.lo } else { dec.lo }
+    let mag_hi: u64 = if neg {
+        let inv: u64 = dec.hi.to_u64() ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        if dec.lo == 0u64 { inv + 1u64 } else { inv }
+    } else {
+        dec.hi.to_u64()
+    }
+
+    if target_scale > dec.scale {
+        let steps: i32 = target_scale - dec.scale
+        let k: i32 = 0i32
+        while k < steps {
+            let (nhi, nlo): (u64, u64) = u128_mul_10(mag_hi, mag_lo)?
+            mag_hi = nhi
+            mag_lo = nlo
+            k += 1i32
+        }
+    } else {
+        let steps: i32 = dec.scale - target_scale
+        let k: i32 = 0i32
+        while k < steps {
+            let (nhi, nlo): (u64, u64) = u128_div_10(mag_hi, mag_lo)
+            mag_hi = nhi
+            mag_lo = nlo
+            k += 1i32
+        }
+    }
+
+    if !neg {
+        if (mag_hi & 0x8000_0000_0000_0000u64) != 0u64 {
+            fail .InvalidDecimal
+        }
+        OrcDecimal { hi: mag_hi.to_i64(), lo: mag_lo, scale: target_scale }
+    } else {
+        let res_lo: u64 = 0u64 - mag_lo
+        let inv_hi: u64 = mag_hi ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let res_hi: u64 = if mag_lo == 0u64 { inv_hi + 1u64 } else { inv_hi }
+        OrcDecimal { hi: res_hi.to_i64(), lo: res_lo, scale: target_scale }
+    }
+}

@@ -1,0 +1,555 @@
+/// Unit tests for Byte RLE, Boolean RLE, Integer RLE v1, Integer RLE v2 (all 4
+/// sub-encodings using exact Apache ORC spec & `orc-rust` wire vectors), Float/Double,
+/// Timestamp (including ORC-763), 128-bit Decimal, String Direct & Dictionary, and
+/// compound types (Struct parent present merge, List/Map lengths, Union tags).
+namespace orc_columnar
+
+test "byte_rle_orc_rust_vectors_and_roundtrip" {
+    // Vectors from orc-rust/src/encoding/byte.rs
+    let v1: [u8; 2] = [0x61u8, 0x00u8]
+    let out1: [u8; 100] = [1u8; 100]
+    let _ = decode_byte_rle_into(v1, 100u64, mut out1)?
+    let i: u64 = 0u64
+    while i < 100u64 {
+        assert out1[i] == 0u8
+        i += 1u64
+    }
+
+    let v2: [u8; 2] = [0x01u8, 0x01u8]
+    let out2: [u8; 4] = [0u8; 4]
+    let _ = decode_byte_rle_into(v2, 4u64, mut out2)?
+    assert out2[0u64] == 1u8 && out2[3u64] == 1u8
+
+    let v3: [u8; 3] = [0xFEu8, 0x44u8, 0x45u8]
+    let out3: [u8; 2] = [0u8; 2]
+    let _ = decode_byte_rle_into(v3, 2u64, mut out3)?
+    assert out3[0u64] == 0x44u8 && out3[1u64] == 0x45u8
+
+    // Mixed run (>130) + literals (>128) + short run round-trip
+    let src: Vec<u8> = Vec.new()
+    let k: u64 = 0u64
+    while k < 150u64 { src.push(0xAAu8); k += 1u64 }
+    let m: u64 = 0u64
+    while m < 140u64 { src.push((m & 0x7Fu64).to_u8()); m += 1u64 }
+    let r: u64 = 0u64
+    while r < 5u64 { src.push(0xFFu8); r += 1u64 }
+
+    let enc: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_byte_rle(src.view_of(), mut enc)
+    let dec: Vec<u8> = Vec.filled(src.len(), 0u8)
+    let _ = decode_byte_rle_into(enc.view_of(), src.len(), mut dec.slice_mut(0u64, src.len()))?
+    let c: u64 = 0u64
+    while c < src.len() {
+        assert dec[c] == src[c]
+        c += 1u64
+    }
+}
+
+test "boolean_rle_orc_rust_vectors_and_roundtrip" {
+    // 800 false values: [0x61, 0x00]
+    let d1: [u8; 2] = [0x61u8, 0x00u8]
+    let out1: [bool; 800] = [true; 800]
+    let tc1: u64 = decode_bool_rle_into(d1, 800u64, mut out1)?
+    assert tc1 == 0u64
+    assert !out1[0u64] && !out1[799u64]
+
+    // [0xff, 0x80] -> 1 true followed by 7 false (MSB-first!)
+    let d2: [u8; 2] = [0xFFu8, 0x80u8]
+    let out2: [bool; 8] = [false; 8]
+    let tc2: u64 = decode_bool_rle_into(d2, 8u64, mut out2)?
+    assert tc2 == 1u64
+    assert out2[0u64] && !out2[1u64] && !out2[7u64]
+
+    // [0xfe, 0b01000100, 0b01000101]
+    let d3: [u8; 3] = [0xFEu8, 0x44u8, 0x45u8]
+    let out3: [bool; 16] = [false; 16]
+    let tc3: u64 = decode_bool_rle_into(d3, 16u64, mut out3)?
+    assert tc3 == 5u64
+    assert !out3[0u64] && out3[1u64] && out3[5u64] && out3[9u64] && out3[13u64] && out3[15u64]
+
+    // Non-multiple-of-8 roundtrip
+    let bits: Vec<bool> = Vec.new()
+    let i: u64 = 0u64
+    while i < 137u64 {
+        bits.push((i % 3u64) == 0u64 || (i % 11u64) == 0u64)
+        i += 1u64
+    }
+    let enc: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bool_rle(bits.view_of(), mut enc)
+    let back: Vec<bool> = Vec.filled(137u64, false)
+    let _ = decode_bool_rle_into(enc.view_of(), 137u64, mut back.slice_mut(0u64, 137u64))?
+    let j: u64 = 0u64
+    while j < 137u64 {
+        assert back[j] == bits[j]
+        j += 1u64
+    }
+}
+
+test "rle_v1_exact_orc_rust_vectors_and_signed_roundtrip" {
+    // 100 sevens: [0x61, 0x00, 0x07]
+    let e1: [u8; 3] = [0x61u8, 0x00u8, 0x07u8]
+    let o1: [i64; 100] = [0i64; 100]
+    let _ = decode_rle_v1_i64_into(e1, 100u64, false, mut o1)?
+    assert o1[0u64] == 7i64 && o1[99u64] == 7i64
+
+    // 150 down to 1: [0x7f, 0xff, 0x96, 0x01, 0x11, 0xff, 0x14]
+    let e2: [u8; 7] = [0x7Fu8, 0xFFu8, 0x96u8, 0x01u8, 0x11u8, 0xFFu8, 0x14u8]
+    let o2: [i64; 150] = [0i64; 150]
+    let _ = decode_rle_v1_i64_into(e2, 150u64, false, mut o2)?
+    assert o2[0u64] == 150i64 && o2[149u64] == 1i64
+
+    // Literals + run + literals: [2, 3, 6, 7, 11, 1, 2, 3, 0, 256]
+    let e3: [u8; 13] = [0xFBu8, 0x02u8, 0x03u8, 0x06u8, 0x07u8, 0x0Bu8, 0x00u8, 0x01u8, 0x01u8, 0xFEu8, 0x00u8, 0x80u8, 0x02u8]
+    let o3: [i64; 10] = [0i64; 10]
+    let _ = decode_rle_v1_i64_into(e3, 10u64, false, mut o3)?
+    assert o3[0u64] == 2i64 && o3[4u64] == 11i64 && o3[5u64] == 1i64 && o3[7u64] == 3i64 && o3[9u64] == 256i64
+
+    // Signed RLE v1 encode + decode round-trip with negative runs & literals
+    let src: [i64; 14] = [-500i64, -490i64, -480i64, -470i64, -460i64, 99999i64, -123456i64, 10i64, 5i64, 0i64, -5i64, -10i64, 42i64, 42i64]
+    let enc: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v1_i64(src, true, mut enc)
+    let back: [i64; 14] = [0i64; 14]
+    let _ = decode_rle_v1_i64_into(enc.view_of(), 14u64, true, mut back)?
+    let k: u64 = 0u64
+    while k < 14u64 {
+        assert back[k] == src[k]
+        k += 1u64
+    }
+}
+
+test "rle_v2_short_repeat_direct_delta_patched_base_spec_vectors" {
+    // 1. SHORT_REPEAT: [0x0a, 0x27, 0x10] -> [10000; 5]
+    let sr: [u8; 3] = [0x0Au8, 0x27u8, 0x10u8]
+    let o_sr: [i64; 5] = [0i64; 5]
+    let _ = decode_rle_v2_i64_into(sr, 5u64, false, mut o_sr)?
+    assert o_sr[0u64] == 10000i64 && o_sr[4u64] == 10000i64
+
+    // 2. DIRECT unsigned: [0x5e, 0x03, 0x5c, 0xa1, 0xab, 0x1e, 0xde, 0xad, 0xbe, 0xef]
+    let dir_u: [u8; 10] = [0x5Eu8, 0x03u8, 0x5Cu8, 0xA1u8, 0xABu8, 0x1Eu8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let o_du: [i64; 4] = [0i64; 4]
+    let _ = decode_rle_v2_i64_into(dir_u, 4u64, false, mut o_du)?
+    assert o_du[0u64] == 23713i64 && o_du[1u64] == 43806i64 && o_du[2u64] == 57005i64 && o_du[3u64] == 48879i64
+
+    // 3. DIRECT signed: [110, 3, 0, 185, 66, 1, 86, 60, 1, 189, 90, 1, 125, 222]
+    let dir_s: [u8; 14] = [110u8, 3u8, 0u8, 185u8, 66u8, 1u8, 86u8, 60u8, 1u8, 189u8, 90u8, 1u8, 125u8, 222u8]
+    let o_ds: [i64; 4] = [0i64; 4]
+    let _ = decode_rle_v2_i64_into(dir_s, 4u64, true, mut o_ds)?
+    assert o_ds[0u64] == 23713i64 && o_ds[1u64] == 43806i64 && o_ds[2u64] == 57005i64 && o_ds[3u64] == 48879i64
+
+    // 4. DELTA aligned 4-bit: [0xc6, 0x09, 0x02, 0x02, 0x22, 0x42, 0x42, 0x46] -> primes [2..29]
+    let dlt4: [u8; 8] = [0xC6u8, 0x09u8, 0x02u8, 0x02u8, 0x22u8, 0x42u8, 0x42u8, 0x46u8]
+    let exp_p: [i64; 10] = [2i64, 3i64, 5i64, 7i64, 11i64, 13i64, 17i64, 19i64, 23i64, 29i64]
+    let o_d4: [i64; 10] = [0i64; 10]
+    let _ = decode_rle_v2_i64_into(dlt4, 10u64, false, mut o_d4)?
+    let pi: u64 = 0u64
+    while pi < 10u64 {
+        assert o_d4[pi] == exp_p[pi]
+        pi += 1u64
+    }
+
+    // 5. DELTA unaligned 3-bit: [196, 9, 2, 2, 74, 40, 166] -> same primes [2..29]
+    let dlt3: [u8; 7] = [196u8, 9u8, 2u8, 2u8, 74u8, 40u8, 166u8]
+    let o_d3: [i64; 10] = [0i64; 10]
+    let _ = decode_rle_v2_i64_into(dlt3, 10u64, false, mut o_d3)?
+    let pi2: u64 = 0u64
+    while pi2 < 10u64 {
+        assert o_d3[pi2] == exp_p[pi2]
+        pi2 += 1u64
+    }
+
+    // 6. PATCHED_BASE spec example (ORC v2 draft)
+    let pb: [u8; 18] = [
+        0x8Eu8, 0x09u8, 0x2Bu8, 0x21u8, 0x07u8, 0xD0u8, 0x1Eu8, 0x00u8, 0x14u8,
+        0x70u8, 0x28u8, 0x32u8, 0x3Cu8, 0x46u8, 0x50u8, 0x5Au8, 0xFCu8, 0xE8u8,
+    ]
+    let exp_pb: [i64; 10] = [2030i64, 2000i64, 2020i64, 1_000_000i64, 2040i64, 2050i64, 2060i64, 2070i64, 2080i64, 2090i64]
+    let o_pb: [i64; 10] = [0i64; 10]
+    let _ = decode_rle_v2_i64_into(pb, 10u64, false, mut o_pb)?
+    let j: u64 = 0u64
+    while j < 10u64 {
+        assert o_pb[j] == exp_pb[j]
+        j += 1u64
+    }
+
+    // 7. Mixed sequence from orc-rust: [2, 1, 64, 5, 80, 1, 1] -> [1,1,1,1,1,0,1,0,1,0,0,1,1,1,1]
+    let mix_v: [u8; 7] = [2u8, 1u8, 64u8, 5u8, 80u8, 1u8, 1u8]
+    let exp_m: [i64; 15] = [1i64, 1i64, 1i64, 1i64, 1i64, 0i64, 1i64, 0i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64, 1i64]
+    let o_m: [i64; 15] = [0i64; 15]
+    let _ = decode_rle_v2_i64_into(mix_v, 15u64, false, mut o_m)?
+    let k: u64 = 0u64
+    while k < 15u64 {
+        assert o_m[k] == exp_m[k]
+        k += 1u64
+    }
+}
+
+test "rle_v2_encoder_all_four_subencodings_roundtrip" {
+    // 1. ShortRepeat (6 identical negatives)
+    let v_sr: [i64; 6] = [-4242i64; 6]
+    let b_sr: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v2_i64(v_sr, true, mut b_sr)
+    assert ((b_sr.view_of()[0u64] >> 6u8) & 3u8) == 0u8
+    let d_sr: [i64; 6] = [0i64; 6]
+    let _ = decode_rle_v2_i64_into(b_sr.view_of(), 6u64, true, mut d_sr)?
+    assert d_sr[0u64] == -4242i64 && d_sr[5u64] == -4242i64
+
+    // 2. Fixed Delta (increasing & decreasing)
+    let v_fd: Vec<i64> = Vec.new()
+    let i: u64 = 0u64
+    while i < 64u64 {
+        v_fd.push(10_000i64 - (i.to_i64() * 37i64))
+        i += 1u64
+    }
+    let b_fd: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v2_i64(v_fd.view_of(), true, mut b_fd)
+    assert ((b_fd.view_of()[0u64] >> 6u8) & 3u8) == 3u8
+    let d_fd: Vec<i64> = Vec.filled(64u64, 0i64)
+    let _ = decode_rle_v2_i64_into(b_fd.view_of(), 64u64, true, mut d_fd.slice_mut(0u64, 64u64))?
+    let fi: u64 = 0u64
+    while fi < 64u64 {
+        assert d_fd[fi] == v_fd[fi]
+        fi += 1u64
+    }
+
+    // 3. Varying Delta (monotonic increasing with varying gaps)
+    let v_vd: [i64; 10] = [100i64, 101i64, 103i64, 106i64, 110i64, 115i64, 121i64, 128i64, 136i64, 145i64]
+    let b_vd: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v2_i64(v_vd, true, mut b_vd)
+    assert ((b_vd.view_of()[0u64] >> 6u8) & 3u8) == 3u8
+    let d_vd: [i64; 10] = [0i64; 10]
+    let _ = decode_rle_v2_i64_into(b_vd.view_of(), 10u64, true, mut d_vd)?
+    let vi: u64 = 0u64
+    while vi < 10u64 {
+        assert d_vd[vi] == v_vd[vi]
+        vi += 1u64
+    }
+
+    // 4. PatchedBase with negative base + outlier + jump patch > 255 gap!
+    let v_pb: Vec<i64> = Vec.filled(300u64, -1000i64)
+    let pi: u64 = 0u64
+    while pi < 300u64 {
+        v_pb[pi] = -1000i64 + ((pi % 15u64).to_i64() * 3i64)
+        pi += 1u64
+    }
+    v_pb[2u64] = 5_000_000i64
+    v_pb[280u64] = 9_999_999i64
+    let b_pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v2_i64(v_pb.view_of(), true, mut b_pb)
+    assert ((b_pb.view_of()[0u64] >> 6u8) & 3u8) == 2u8
+    let d_pb: Vec<i64> = Vec.filled(300u64, 0i64)
+    let _ = decode_rle_v2_i64_into(b_pb.view_of(), 300u64, true, mut d_pb.slice_mut(0u64, 300u64))?
+    let pc: u64 = 0u64
+    while pc < 300u64 {
+        assert d_pb[pc] == v_pb[pc]
+        pc += 1u64
+    }
+
+    // 5. Direct with signed extremes (i64::MIN, i64::MAX)
+    let v_ext: [i64; 5] = [std.i64.MIN, -1i64, 0i64, 1i64, std.i64.MAX]
+    let b_ext: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v2_i64(v_ext, true, mut b_ext)
+    let d_ext: [i64; 5] = [0i64; 5]
+    let _ = decode_rle_v2_i64_into(b_ext.view_of(), 5u64, true, mut d_ext)?
+    let ei: u64 = 0u64
+    while ei < 5u64 {
+        assert d_ext[ei] == v_ext[ei]
+        ei += 1u64
+    }
+}
+
+test "timestamp_and_orc_763_roundtrip" {
+    let cases: [OrcTimestamp; 8] = [
+        OrcTimestamp { seconds: 0i64, nanos: 0u32 },
+        OrcTimestamp { seconds: ORC_EPOCH_SECONDS, nanos: 0u32 },
+        OrcTimestamp { seconds: ORC_EPOCH_SECONDS + 86_400i64, nanos: 123_456_789u32 },
+        OrcTimestamp { seconds: ORC_EPOCH_SECONDS + 100i64, nanos: 500_000_000u32 },
+        OrcTimestamp { seconds: -2i64, nanos: 0u32 },
+        OrcTimestamp { seconds: -2i64, nanos: 999_999_999u32 },
+        OrcTimestamp { seconds: -1i64, nanos: 999_999u32 },
+        OrcTimestamp { seconds: -100i64, nanos: 1_234_000u32 },
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let ts: OrcTimestamp = cases[i]
+        let (s_rel, n_enc): (i64, u64) = encode_orc_timestamp(ORC_EPOCH_SECONDS, ts)?
+        let dec: OrcTimestamp = decode_orc_timestamp(ORC_EPOCH_SECONDS, s_rel, n_enc)?
+        assert dec == ts
+        i += 1u64
+    }
+
+    // ORC-763 unrepresentable gap: seconds == -1 && nanos > 999_999 must fail cleanly
+    let rejected: bool = try {
+        let _ = encode_orc_timestamp(ORC_EPOCH_SECONDS, OrcTimestamp { seconds: -1i64, nanos: 1_000_000u32 })?
+        false
+    } catch {
+        OrcError.InvalidTimestamp => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "decimal_128_varint_and_scale_repair" {
+    // Test positive, negative, and >64-bit 128-bit values
+    let hi_vals: [i64; 5] = [0i64, 0i64, -1i64, 5i64, -6i64]
+    let lo_vals: [u64; 5] = [0u64, 123456789u64, 0xFFFF_FFFF_FFFF_FFF6u64, 0x1234_5678_9ABC_DEF0u64, 0xFEDC_BA98_7654_3210u64]
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        write_decimal_varint_i128(mut b, hi_vals[i], lo_vals[i])
+        i += 1u64
+    }
+    let pos: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 5u64 {
+        let (h, l): (i64, u64) = read_decimal_varint_i128(b.view_of(), mut pos)?
+        assert h == hi_vals[j] && l == lo_vals[j]
+        j += 1u64
+    }
+
+    // Scale repair up (123 scale 2 -> 12300 scale 4) and down (-12300 scale 4 -> -123 scale 2)
+    let up: OrcDecimal = repair_decimal_scale(OrcDecimal.from_i64(123i64, 2i32), 4i32)?
+    assert up == OrcDecimal.from_i64(12_300i64, 4i32)
+    let down: OrcDecimal = repair_decimal_scale(OrcDecimal.from_i64(-12_300i64, 4i32), 2i32)?
+    assert down == OrcDecimal.from_i64(-123i64, 2i32)
+}
+
+test "compound_types_struct_list_map_union_decoders" {
+    // 1. STRUCT parent present merge: 5 rows, parent = [T, F, T, F, T], child stream (3 bits) = [T, F, T]
+    let parent_p: [bool; 5] = [true, false, true, false, true]
+    let child_bits: [bool; 3] = [true, false, true]
+    let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bool_rle(child_bits, mut cb)
+    let merged: [bool; 5] = [false; 5]
+    let eff_nn: u64 = merge_parent_present_into(parent_p, .Some(cb.view_of()), 5u64, mut merged)?
+    assert eff_nn == 2u64
+    assert merged[0u64] && !merged[1u64] && !merged[2u64] && !merged[3u64] && merged[4u64]
+
+    // 2. LIST / MAP lengths with nulls: 4 lists, [len=2, null, len=0, len=3]
+    let lp: [bool; 4] = [true, false, true, true]
+    let lpb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bool_rle(lp, mut lpb)
+    let lvals: [i64; 3] = [2i64, 0i64, 3i64]
+    let llb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v2_i64(lvals, false, mut llb)
+    let list_streams: ColumnStreams = ColumnStreams {
+        column_id: 1u32,
+        encoding: ColumnEncoding.direct_v2(),
+        has_encoding: true,
+        present: .Some(lpb.view_of()),
+        data: .None,
+        length: .Some(llb.view_of()),
+        dictionary_data: .None,
+        secondary: .None,
+        row_index: .None,
+        bloom_filter: .None,
+    }
+    let out_p: [bool; 4] = [false; 4]
+    let out_l: [u32; 4] = [0u32; 4]
+    let tmp_l: [i32; 4] = [0i32; 4]
+    let (tot_children, list_nn): (u64, u64) = decode_collection_lengths_into(list_streams, 4u64, mut out_p, mut out_l, mut tmp_l)?
+    assert list_nn == 3u64 && tot_children == 5u64
+    assert out_p[0u64] && out_l[0u64] == 2u32
+    assert !out_p[1u64] && out_l[1u64] == 0u32
+    assert out_p[2u64] && out_l[2u64] == 0u32
+    assert out_p[3u64] && out_l[3u64] == 3u32
+
+    // 3. UNION tags Byte RLE with nulls: [tag=0, null, tag=2, tag=1]
+    let up: [bool; 4] = [true, false, true, true]
+    let upb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bool_rle(up, mut upb)
+    let utags: [u8; 3] = [0u8, 2u8, 1u8]
+    let utb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_byte_rle(utags, mut utb)
+    let union_streams: ColumnStreams = ColumnStreams {
+        column_id: 2u32,
+        encoding: ColumnEncoding.direct(),
+        has_encoding: true,
+        present: .Some(upb.view_of()),
+        data: .Some(utb.view_of()),
+        length: .None,
+        dictionary_data: .None,
+        secondary: .None,
+        row_index: .None,
+        bloom_filter: .None,
+    }
+    let u_p: [bool; 4] = [false; 4]
+    let u_t: [u8; 4] = [9u8; 4]
+    let u_nn: u64 = decode_union_tags_into(union_streams, 4u64, mut u_p, mut u_t)?
+    assert u_nn == 3u64
+    assert u_p[0u64] && u_t[0u64] == 0u8
+    assert !u_p[1u64]
+    assert u_p[2u64] && u_t[2u64] == 2u8
+    assert u_p[3u64] && u_t[3u64] == 1u8
+}
+
+test "rle_v2_patched_base_java_orc_signed_vector" {
+    // Exact 220-value signed PatchedBase stream generated by Apache ORC Java (from orc-rust rle_v2::tests::patched_base_1)
+    let data: [u8; 270] = [
+        144u8, 109u8, 4u8, 164u8, 141u8, 16u8, 131u8, 194u8, 0u8, 240u8, 112u8, 64u8, 60u8, 84u8, 24u8, 3u8,
+        193u8, 201u8, 128u8, 120u8, 60u8, 33u8, 4u8, 244u8, 3u8, 193u8, 192u8, 224u8, 128u8, 56u8, 32u8, 15u8,
+        22u8, 131u8, 129u8, 225u8, 0u8, 112u8, 84u8, 86u8, 14u8, 8u8, 106u8, 193u8, 192u8, 228u8, 160u8, 64u8,
+        32u8, 14u8, 213u8, 131u8, 193u8, 192u8, 240u8, 121u8, 124u8, 30u8, 18u8, 9u8, 132u8, 67u8, 0u8, 224u8,
+        120u8, 60u8, 28u8, 14u8, 32u8, 132u8, 65u8, 192u8, 240u8, 160u8, 56u8, 61u8, 91u8, 7u8, 3u8, 193u8,
+        192u8, 240u8, 120u8, 76u8, 29u8, 23u8, 7u8, 3u8, 220u8, 192u8, 240u8, 152u8, 60u8, 52u8, 15u8, 7u8,
+        131u8, 129u8, 225u8, 0u8, 144u8, 56u8, 30u8, 14u8, 44u8, 140u8, 129u8, 194u8, 224u8, 120u8, 0u8, 28u8,
+        15u8, 8u8, 6u8, 129u8, 198u8, 144u8, 128u8, 104u8, 36u8, 27u8, 11u8, 38u8, 131u8, 33u8, 48u8, 224u8,
+        152u8, 60u8, 111u8, 6u8, 183u8, 3u8, 112u8, 0u8, 1u8, 78u8, 5u8, 46u8, 2u8, 1u8, 1u8, 141u8,
+        3u8, 1u8, 1u8, 138u8, 22u8, 0u8, 65u8, 1u8, 4u8, 0u8, 225u8, 16u8, 209u8, 192u8, 4u8, 16u8,
+        8u8, 36u8, 16u8, 3u8, 48u8, 1u8, 3u8, 13u8, 33u8, 0u8, 176u8, 0u8, 1u8, 94u8, 18u8, 0u8,
+        68u8, 0u8, 33u8, 1u8, 143u8, 0u8, 1u8, 7u8, 93u8, 0u8, 25u8, 0u8, 5u8, 0u8, 2u8, 0u8,
+        4u8, 0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 16u8, 0u8, 1u8, 11u8, 150u8, 0u8, 3u8, 0u8,
+        1u8, 0u8, 1u8, 99u8, 157u8, 0u8, 1u8, 140u8, 54u8, 0u8, 162u8, 1u8, 130u8, 0u8, 16u8, 112u8,
+        67u8, 66u8, 0u8, 2u8, 4u8, 0u8, 0u8, 224u8, 0u8, 1u8, 0u8, 16u8, 64u8, 16u8, 91u8, 198u8,
+        1u8, 2u8, 0u8, 32u8, 144u8, 64u8, 0u8, 12u8, 2u8, 8u8, 24u8, 0u8, 64u8, 0u8, 1u8, 0u8,
+        0u8, 8u8, 48u8, 51u8, 128u8, 0u8, 2u8, 12u8, 16u8, 32u8, 32u8, 71u8, 128u8, 19u8,
+    ]
+    // Complete with final byte 76u8 (271 bytes total)
+    let full: std.bytes.Bytes = std.bytes.Bytes.with_capacity(271u64)
+    full.push_bytes(data)
+    full.push_byte(76u8)
+    let out: [i64; 226] = [0i64; 226]
+    let _ = decode_rle_v2_i64_into(full.view_of(), 226u64, true, mut out)?
+    // Verify key head, outliers, negatives, and tail values from Java ORC reference
+    assert out[0u64] == 20i64
+    assert out[15u64] == 1783i64
+    assert out[16u64] == 475i64
+    assert out[88u64] == 7244i64
+    assert out[89u64] == 11813i64
+    assert out[93u64] == -13i64
+    assert out[117u64] == -71i64
+    assert out[151u64] == -200i64
+    assert out[153u64] == -943i64
+    assert out[167u64] == -12751i64
+    assert out[225u64] == 16i64
+    let sum: i64 = 0i64
+    let si: u64 = 0u64
+    while si < 226u64 {
+        sum += out[si]
+        si += 1u64
+    }
+    assert sum == 13102i64
+}
+
+@overflow(wrap)
+priv fn test_mix_pattern(i: u64) -> u64 {
+    (i * 0x9E37_79B9_7F4A_7C15u64) ^ (i + 1u64)
+}
+
+test "rle_v2_all_32_bit_widths_pack_unpack_roundtrip" {
+    let code: u8 = 0u8
+    while code < 32u8 {
+        let bw: u32 = rle_v2_decode_bit_width(code)
+        assert rle_v2_encode_bit_width(bw) == code
+        let mask: u64 = if bw == 64u32 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << bw.to_u64()) - 1u64 }
+        let src: [u64; 13] = [0u64; 13]
+        let i: u64 = 0u64
+        while i < 13u64 {
+            src[i] = test_mix_pattern(i) & mask
+            i += 1u64
+        }
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let enc_len: u64 = 12u64
+        b.push_byte(0x40u8 | (code << 1u8))
+        b.push_byte(enc_len.to_u8())
+        pack_ints_u64(src, 13u64, bw, mut b)
+        let out: [i64; 13] = [0i64; 13]
+        let _ = decode_rle_v2_i64_into(b.view_of(), 13u64, false, mut out)?
+        let j: u64 = 0u64
+        while j < 13u64 {
+            assert out[j].to_u64() == src[j]
+            j += 1u64
+        }
+        code += 1u8
+    }
+}
+
+test "rle_v2_i32_and_i16_signed_extremes" {
+    let v32: [i32; 8] = [std.i32.MIN, -100_000i32, -1i32, 0i32, 1i32, 42i32, 100_000i32, std.i32.MAX]
+    let b32: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v2_i32(v32, true, mut b32)
+    let o32: [i32; 8] = [0i32; 8]
+    let _ = decode_rle_v2_i32_into(b32.view_of(), 8u64, true, mut o32)?
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert o32[i] == v32[i]
+        i += 1u64
+    }
+
+    // i16 Direct signed edge case from orc-rust direct.rs: [109, -17809, -29946, -17285]
+    let v16: [i16; 4] = [109i16, -17809i16, -29946i16, -17285i16]
+    let zz16: [u64; 4] = [
+        zigzag_encode_i16(v16[0u64]).to_u64(),
+        zigzag_encode_i16(v16[1u64]).to_u64(),
+        zigzag_encode_i16(v16[2u64]).to_u64(),
+        zigzag_encode_i16(v16[3u64]).to_u64(),
+    ]
+    let b16: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_rle_v2_direct_raw(mut b16, zz16, 4u64)
+    let o16: [i16; 4] = [0i16; 4]
+    let _ = decode_rle_v2_i16_into(b16.view_of(), 4u64, true, mut o16)?
+    assert o16[0u64] == 109i16 && o16[1u64] == -17809i16 && o16[2u64] == -29946i16 && o16[3u64] == -17285i16
+}
+
+test "float_and_double_special_values_with_nulls" {
+    let f32_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let f32_in: [f32; 5] = [std.f32.NEG_INFINITY, -0.0f32, 0.0f32, std.f32.NAN, std.f32.INFINITY]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        f32_raw.push_u32_le(f32_in[i].to_bits())
+        i += 1u64
+    }
+    let pres: [bool; 7] = [true, false, true, true, false, true, true]
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bool_rle(pres, mut pb)
+    let cs32: ColumnStreams = ColumnStreams {
+        column_id: 1u32,
+        encoding: ColumnEncoding.direct(),
+        has_encoding: true,
+        present: .Some(pb.view_of()),
+        data: .Some(f32_raw.view_of()),
+        length: .None,
+        dictionary_data: .None,
+        secondary: .None,
+        row_index: .None,
+        bloom_filter: .None,
+    }
+    let op: [bool; 7] = [false; 7]
+    let ov: [f32; 7] = [0.0f32; 7]
+    let nn: u64 = decode_f32_column_into(cs32, 7u64, mut op, mut ov)?
+    assert nn == 5u64
+    assert op[0u64] && ov[0u64] == std.f32.NEG_INFINITY
+    assert !op[1u64]
+    assert op[2u64] && ov[2u64].to_bits() == (-0.0f32).to_bits()
+    assert op[3u64] && ov[3u64] == 0.0f32
+    assert !op[4u64]
+    assert op[5u64] && ov[5u64].is_nan()
+    assert op[6u64] && ov[6u64] == std.f32.INFINITY
+}
+
+test "rle_v2_multi_run_over_512_values" {
+    // 1100 values spanning 3 RLE v2 runs (mixing monotonic delta, short repeats, and variable direct)
+    let vals: Vec<i64> = Vec.with_capacity(1100u64)
+    let i: u64 = 0u64
+    while i < 600u64 {
+        vals.push(i.to_i64() * 13i64 - 5000i64)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 500u64 {
+        if (j % 50u64) == 7u64 {
+            vals.push(9_876_543i64)
+        } else {
+            vals.push((j % 17u64).to_i64() * 11i64)
+        }
+        j += 1u64
+    }
+    let enc: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_rle_v2_i64(vals.view_of(), true, mut enc)
+    let dec: Vec<i64> = Vec.filled(1100u64, 0i64)
+    let _ = decode_rle_v2_i64_into(enc.view_of(), 1100u64, true, mut dec.slice_mut(0u64, 1100u64))?
+    let k: u64 = 0u64
+    while k < 1100u64 {
+        assert dec[k] == vals[k]
+        k += 1u64
+    }
+}

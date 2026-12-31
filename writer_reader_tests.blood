@@ -1,0 +1,478 @@
+/// End-to-end multi-stripe `OrcWriter` <-> `OrcReader` round-trips across all codecs
+/// (`NONE`, `ZLIB`, `SNAPPY`, `LZ4`), `@budget(max_heap_allocs: 0)` proof for the
+/// zero-allocation `OrcFileView` / `StripeView` / `decode_*_into` fast path, and
+/// corruption / DoS / schema-depth / fuzzing safety tests.
+namespace orc_columnar
+
+priv fn build_sample_orc(comp: CompressionKind) -> Vec<u8> fails { OrcError } {
+    let fields: Vec<OrcFieldSpec> = Vec.new()
+    fields.push(OrcFieldSpec.simple("id", .Long))
+    fields.push(OrcFieldSpec.simple("flags", .Int))
+    fields.push(OrcFieldSpec.simple("metric", .Double))
+    fields.push(OrcFieldSpec.simple("score", .Float))
+    fields.push(OrcFieldSpec.simple("active", .Boolean))
+    fields.push(OrcFieldSpec.simple("region", .String))
+    fields.push(OrcFieldSpec.simple("label", .String))
+    fields.push(OrcFieldSpec.simple("payload", .Binary))
+    fields.push(OrcFieldSpec.simple("day", .Date))
+    fields.push(OrcFieldSpec.simple("ts", .Timestamp))
+    fields.push(OrcFieldSpec.decimal("price", 12u32, 2u32))
+
+    let cfg: OrcWriterConfig = OrcWriterConfig {
+        compression: comp,
+        compression_block_size: 4096u64,
+        row_index_stride: 10_000u32,
+    }
+    let w: OrcWriter = OrcWriter.new(move fields, cfg)?
+    let meta_v: Vec<u8> = Vec.new()
+    meta_v.push(0x4Fu8)
+    meta_v.push(0x4Bu8)
+    w.add_user_metadata("producer", move meta_v)
+
+    let regions: [str; 4] = ["us-east", "eu-west", "ap-south", "sa-east"]
+
+    let s: u64 = 0u64
+    while s < 2u64 {
+        let c_id: Vec<Option<i64>> = Vec.new()
+        let c_flags: Vec<Option<i32>> = Vec.new()
+        let c_metric: Vec<Option<f64>> = Vec.new()
+        let c_score: Vec<Option<f32>> = Vec.new()
+        let c_active: Vec<Option<bool>> = Vec.new()
+        let c_region: Vec<Option<str>> = Vec.new()
+        let c_label: Vec<Option<str>> = Vec.new()
+        let c_bin: Vec<Option<Vec<u8>>> = Vec.new()
+        let c_date: Vec<Option<i32>> = Vec.new()
+        let c_ts: Vec<Option<OrcTimestamp>> = Vec.new()
+        let c_dec: Vec<Option<OrcDecimal>> = Vec.new()
+
+        let r: u64 = 0u64
+        while r < 32u64 {
+            let gid: i64 = (s * 32u64 + r).to_i64()
+            c_id.push(.Some(1000i64 + gid * 7i64))
+            if (r % 5u64) == 0u64 {
+                c_flags.push(.None)
+                c_region.push(.None)
+                c_dec.push(.None)
+            } else {
+                c_flags.push(.Some((gid * 3i64 - 50i64).to_i32()))
+                c_region.push(.Some(regions[(r + s) & 3u64].clone()))
+                c_dec.push(.Some(OrcDecimal.from_i64(gid * 125i64 - 500i64, 2i32)))
+            }
+            if (r % 7u64) == 0u64 {
+                c_metric.push(.None)
+                c_score.push(.None)
+                c_active.push(.None)
+                c_label.push(.None)
+                c_bin.push(.None)
+                c_date.push(.None)
+                c_ts.push(.None)
+            } else {
+                c_metric.push(.Some((gid.to_f64()) * 0.25f64 - 10.0f64))
+                c_score.push(.Some((gid.to_f32()) * 0.5f32))
+                c_active.push(.Some((r & 1u64) == 0u64))
+                c_label.push(.Some("ev-$gid"))
+                let blob: Vec<u8> = Vec.new()
+                blob.push((gid & 0xFFi64).to_u8())
+                blob.push(((gid + 17i64) & 0xFFi64).to_u8())
+                c_bin.push(.Some(move blob))
+                c_date.push(.Some(19_000i32 + gid.to_i32()))
+                c_ts.push(.Some(OrcTimestamp {
+                    seconds: ORC_EPOCH_SECONDS + gid * 60i64,
+                    nanos: ((r * 1_000_000u64) % 1_000_000_000u64).to_u32(),
+                }))
+            }
+            r += 1u64
+        }
+
+        let cols: Vec<ColumnInput> = Vec.new()
+        cols.push(.Long { values: move c_id })
+        cols.push(.Int { values: move c_flags })
+        cols.push(.Double { values: move c_metric })
+        cols.push(.Float { values: move c_score })
+        cols.push(.Boolean { values: move c_active })
+        cols.push(.StringDictionary { values: move c_region })
+        cols.push(.StringDirect { values: move c_label })
+        cols.push(.Binary { values: move c_bin })
+        cols.push(.Date { values: move c_date })
+        cols.push(.Timestamp { values: move c_ts })
+        cols.push(.Decimal { values: move c_dec })
+        w.write_stripe(move cols)?
+        s += 1u64
+    }
+
+    w.finish()?
+}
+
+test "writer_reader_full_multi_stripe_roundtrip_all_codecs" {
+    let codecs: [CompressionKind; 4] = [.None, .Zlib, .Snappy, .Lz4]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let comp: CompressionKind = codecs[ci]
+        let file_bytes: Vec<u8> = build_sample_orc(comp)?
+        let reader: OrcReader = OrcReader.open(file_bytes.view_of())?
+        assert reader.compression() == comp
+        assert reader.num_stripes() == 2u64
+        assert reader.num_rows() == 64u64
+        assert reader.tail.footer.types.len() == 12u64
+        assert reader.tail.footer.metadata.len() == 1u64
+        assert reader.tail.metadata.stripe_stats.len() == 2u64
+        assert reader.tail.footer.statistics.len() == 12u64
+
+        // Check aggregated file statistics on column 1 (`id`: 1000..1000 + 63*7 = 1441)
+        if reader.tail.footer.statistics.get_view(1u64) is .Some(cs1) {
+            assert cs1.number_of_values == 64u64 && !cs1.has_null
+            let .Some(ist) = cs1.int_statistics else { assert false; return }
+            assert ist.minimum == .Some(1000i64)
+            assert ist.maximum == .Some(1441i64)
+        } else {
+            assert false
+        }
+
+        // Verify Stripe 1 values across every column type
+        let ids: Vec<Option<i64>> = reader.read_i64_column(1u64, 1u32)?
+        let flags: Vec<Option<i32>> = reader.read_i32_column(1u64, 2u32)?
+        let metrics: Vec<Option<f64>> = reader.read_f64_column(1u64, 3u32)?
+        let scores: Vec<Option<f32>> = reader.read_f32_column(1u64, 4u32)?
+        let actives: Vec<Option<bool>> = reader.read_bool_column(1u64, 5u32)?
+        let regions: Vec<Option<str>> = reader.read_string_column(1u64, 6u32)?
+        let labels: Vec<Option<str>> = reader.read_string_column(1u64, 7u32)?
+        let bins: Vec<Option<Vec<u8>>> = reader.read_binary_column(1u64, 8u32)?
+        let dates: Vec<Option<i32>> = reader.read_i32_column(1u64, 9u32)?
+        let tss: Vec<Option<OrcTimestamp>> = reader.read_timestamp_column(1u64, 10u32)?
+        let decs: Vec<Option<OrcDecimal>> = reader.read_decimal_column(1u64, 11u32)?
+
+        assert ids.len() == 32u64
+        assert ids[0u64] == .Some(1000i64 + 32i64 * 7i64)
+        assert flags[0u64].is_none()
+        assert flags[1u64] == .Some((33i64 * 3i64 - 50i64).to_i32())
+        assert metrics[0u64].is_none()
+        assert metrics[1u64] == .Some(33.0f64 * 0.25f64 - 10.0f64)
+        assert scores[1u64] == .Some(33.0f32 * 0.5f32)
+        assert actives[0u64].is_none() && actives[2u64] == .Some(true) && actives[1u64] == .Some(false)
+        assert regions[0u64].is_none()
+        if regions.get_view(1u64) is .Some(r1) {
+            assert r1 == .Some("ap-south")
+        } else {
+            assert false
+        }
+        if labels.get_view(1u64) is .Some(l1) {
+            assert l1 == .Some("ev-33")
+        } else {
+            assert false
+        }
+        if bins.get_view(1u64) is .Some(b1) {
+            if b1 is .Some(bv) {
+                assert bv.len() == 2u64 && bv[0u64] == 33u8 && bv[1u64] == 50u8
+            } else {
+                assert false
+            }
+        }
+        assert dates[1u64] == .Some(19_033i32)
+        assert tss[1u64] == .Some(OrcTimestamp { seconds: ORC_EPOCH_SECONDS + 33i64 * 60i64, nanos: 1_000_000u32 })
+        assert decs[0u64].is_none()
+        assert decs[1u64] == .Some(OrcDecimal.from_i64(33i64 * 125i64 - 500i64, 2i32))
+        ci += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_scan_orc_none(data: [u8]) -> u64 fails { OrcError } {
+    let view: OrcFileView = OrcFileView.parse(data, OrcLimits.default())?
+    let acc: u64 = view.number_of_rows ^ (view.num_stripes << 16u64)
+
+    // Stack-only scratch buffers (0 heap allocations!)
+    let p_buf: [bool; 64] = [false; 64]
+    let i64_buf: [i64; 64] = [0i64; 64]
+    let i32_buf: [i32; 64] = [0i32; 64]
+    let f64_buf: [f64; 64] = [0.0f64; 64]
+    let f32_buf: [f32; 64] = [0.0f32; 64]
+    let b_buf: [bool; 64] = [false; 64]
+    let d_offs: [u32; 64] = [0u32; 64]
+    let d_lens: [u32; 64] = [0u32; 64]
+    let idx_buf: [u32; 64] = [0u32; 64]
+    let tmp_i32: [i32; 64] = [0i32; 64]
+
+    let sit: StripeInfoIter = view.stripes()
+    loop {
+        let .Some(sinfo) = sit.next()? else { break }
+        let rows: u64 = sinfo.number_of_rows
+        let sv: StripeView = view.open_stripe(sinfo)?
+
+        let s_id: ColumnStreams = sv.column_streams(1u32)?
+        let _ = decode_i64_column_into(s_id, rows, mut p_buf, mut i64_buf)?
+
+        let s_fl: ColumnStreams = sv.column_streams(2u32)?
+        let _ = decode_i32_column_into(s_fl, rows, mut p_buf, mut i32_buf)?
+
+        let s_mt: ColumnStreams = sv.column_streams(3u32)?
+        let _ = decode_f64_column_into(s_mt, rows, mut p_buf, mut f64_buf)?
+
+        let s_sc: ColumnStreams = sv.column_streams(4u32)?
+        let _ = decode_f32_column_into(s_sc, rows, mut p_buf, mut f32_buf)?
+
+        let s_ac: ColumnStreams = sv.column_streams(5u32)?
+        let _ = decode_bool_column_into(s_ac, rows, mut p_buf, mut b_buf)?
+
+        let s_rg: ColumnStreams = sv.column_streams(6u32)?
+        let (dict_bytes, _, _): ([u8], u64, u64) = decode_string_dict_into(
+            s_rg, rows, mut p_buf, mut d_offs, mut d_lens, mut idx_buf, mut tmp_i32,
+        )?
+        let r: u64 = 0u64
+        while r < rows {
+            acc = acc ^ i64_buf[r].to_u64() ^ i32_buf[r].to_u64() ^ f64_buf[r].to_bits() ^ f32_buf[r].to_bits().to_u64()
+            if p_buf[r] {
+                let d: u64 = idx_buf[r].to_u64()
+                let o: u64 = d_offs[d].to_u64()
+                let l: u64 = d_lens[d].to_u64()
+                if l > 0u64 {
+                    acc = acc ^ dict_bytes[o].to_u64()
+                }
+            }
+            r += 1u64
+        }
+
+        let s_lb: ColumnStreams = sv.column_streams(7u32)?
+        let (str_bytes, _): ([u8], u64) = decode_string_direct_into(
+            s_lb, rows, mut p_buf, mut d_offs, mut d_lens, mut tmp_i32,
+        )?
+        let r2: u64 = 0u64
+        while r2 < rows {
+            if p_buf[r2] {
+                let o: u64 = d_offs[r2].to_u64()
+                let l: u64 = d_lens[r2].to_u64()
+                if l > 0u64 {
+                    acc = acc ^ str_bytes[o].to_u64()
+                }
+            }
+            r2 += 1u64
+        }
+    }
+    acc
+}
+
+test "zero_alloc_hot_path_budget_proven" {
+    let file_bytes: Vec<u8> = build_sample_orc(.None)?
+    let acc: u64 = zero_alloc_scan_orc_none(file_bytes.view_of())?
+    assert acc != 0u64
+}
+
+test "corruption_dos_limits_and_zero_trap_fuzz" {
+    // 1. Empty & short files
+    let e0: bool = try { let _ = OrcFileView.parse([], OrcLimits.default())?; false } catch { OrcError.Truncated { .. } => true, _ => ? }
+    assert e0
+    let e1: bool = try { let _ = OrcFileView.parse([0x4Fu8, 0x52u8, 0x43u8], OrcLimits.default())?; false } catch { OrcError.Truncated { .. } => true, _ => ? }
+    assert e1
+
+    // 2. Bad header magic
+    let bad_hdr: [u8; 8] = [0x50u8, 0x41u8, 0x52u8, 0x31u8, 0u8, 0u8, 0u8, 1u8]
+    let e2: bool = try { let _ = OrcFileView.parse(bad_hdr, OrcLimits.default())?; false } catch { OrcError.InvalidMagic => true, _ => ? }
+    assert e2
+
+    // 3. Bad postscript length (0 or > file_len - 4)
+    let bad_ps0: [u8; 8] = [0x4Fu8, 0x52u8, 0x43u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let e3: bool = try { let _ = OrcFileView.parse(bad_ps0, OrcLimits.default())?; false } catch { OrcError.InvalidFileTail => true, _ => ? }
+    assert e3
+    let bad_ps_big: [u8; 8] = [0x4Fu8, 0x52u8, 0x43u8, 0u8, 0u8, 0u8, 0u8, 99u8]
+    let e4: bool = try { let _ = OrcFileView.parse(bad_ps_big, OrcLimits.default())?; false } catch { OrcError.InvalidFileTail => true, _ => ? }
+    assert e4
+
+    // 4. Tight OrcLimits enforcement on valid multi-stripe file
+    let good: Vec<u8> = build_sample_orc(.None)?
+    let lim_stripes: OrcLimits = OrcLimits {
+        max_decompressed_bytes: 1_048_576u64,
+        max_stripes: 1u64,
+        max_columns: 64u64,
+        max_rows_per_stripe: 1000u64,
+        max_schema_depth: 16u32,
+    }
+    let e5: bool = try { let _ = OrcFileView.parse(good.view_of(), lim_stripes)?; false } catch { OrcError.LimitExceeded { .. } => true, _ => ? }
+    assert e5
+
+    let lim_cols: OrcLimits = OrcLimits {
+        max_decompressed_bytes: 1_048_576u64,
+        max_stripes: 10u64,
+        max_columns: 4u64,
+        max_rows_per_stripe: 1000u64,
+        max_schema_depth: 16u32,
+    }
+    let e6: bool = try { let _ = OrcReader.open_with_limits(good.view_of(), lim_cols)?; false } catch { OrcError.LimitExceeded { .. } => true, _ => ? }
+    assert e6
+
+    let lim_rows: OrcLimits = OrcLimits {
+        max_decompressed_bytes: 1_048_576u64,
+        max_stripes: 10u64,
+        max_columns: 64u64,
+        max_rows_per_stripe: 10u64,
+        max_schema_depth: 16u32,
+    }
+    let e7: bool = try { let _ = OrcReader.open_with_limits(good.view_of(), lim_rows)?; false } catch { OrcError.LimitExceeded { .. } => true, _ => ? }
+    assert e7
+
+    // 5. Cyclic schema rejection
+    let cyc: Vec<OrcType> = Vec.new()
+    let sub0: Vec<u32> = Vec.new()
+    sub0.push(1u32)
+    let fn0: Vec<str> = Vec.new()
+    fn0.push("loop")
+    cyc.push(OrcType { kind: .Struct, subtypes: move sub0, field_names: move fn0, maximum_length: .None, precision: .None, scale: .None, attributes: Vec.new() })
+    let sub1: Vec<u32> = Vec.new()
+    sub1.push(0u32)
+    cyc.push(OrcType { kind: .List, subtypes: move sub1, field_names: Vec.new(), maximum_length: .None, precision: .None, scale: .None, attributes: Vec.new() })
+    let e_cyc: bool = try { validate_orc_schema(cyc.view_of(), 16u32)?; false } catch { OrcError.InvalidSchema => true, _ => ? }
+    assert e_cyc
+
+    // 6. Truncation sweep over valid file: every prefix must fail cleanly without trapping!
+    let step: u64 = 1u64
+    let glen: u64 = good.len()
+    while step < glen {
+        let _ = try {
+            let _ = parse_orc_file_tail(good.view_of()[0u64..step], OrcLimits.strict())?
+            true
+        } catch {
+            OrcError.Truncated { .. }
+            | OrcError.IntegerOverflow
+            | OrcError.InvalidMagic
+            | OrcError.InvalidFileTail
+            | OrcError.InvalidProtobuf
+            | OrcError.MissingRequiredField { .. }
+            | OrcError.InvalidEnumValue { .. }
+            | OrcError.InvalidSchema
+            | OrcError.UnsupportedCompression { .. }
+            | OrcError.InvalidCompressedData
+            | OrcError.LimitExceeded { .. }
+            | OrcError.InvalidStripeBounds
+            | OrcError.MissingColumn { .. }
+            | OrcError.InvalidColumnEncoding { .. }
+            | OrcError.InvalidRleStream
+            | OrcError.InvalidUtf8
+            | OrcError.BufferTooSmall { .. }
+            | OrcError.InvalidTimestamp
+            | OrcError.InvalidDecimal
+            | OrcError.InvalidWriterInput => false,
+        }
+        step += 17u64
+    }
+
+    // 7. Corrupted RLE v2 streams must fail cleanly without trapping
+    let junk_rle: [u8; 8] = [0x9Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let out_j: [i64; 16] = [0i64; 16]
+    let e_rle: bool = try { let _ = decode_rle_v2_i64_into(junk_rle, 16u64, true, mut out_j)?; false } catch { OrcError.InvalidRleStream => true, _ => ? }
+    assert e_rle
+}
+
+test "writer_reader_all_null_columns_and_utf8_multibyte" {
+    let fields: Vec<OrcFieldSpec> = Vec.new()
+    fields.push(OrcFieldSpec.simple("all_null_long", .Long))
+    fields.push(OrcFieldSpec.simple("utf8_direct", .String))
+    fields.push(OrcFieldSpec.simple("utf8_dict", .String))
+    fields.push(OrcFieldSpec.simple("tiny_byte", .Byte))
+    fields.push(OrcFieldSpec.simple("small_short", .Short))
+
+    let w: OrcWriter = OrcWriter.new(move fields, OrcWriterConfig.default())?
+    let c0: Vec<Option<i64>> = Vec.new()
+    let c1: Vec<Option<str>> = Vec.new()
+    let c2: Vec<Option<str>> = Vec.new()
+    let c3: Vec<Option<i8>> = Vec.new()
+    let c4: Vec<Option<i16>> = Vec.new()
+
+    let samples: [str; 5] = ["", "São Paulo", "日本語", "💯", "ORC"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        c0.push(.None)
+        c1.push(.Some(samples[i].clone()))
+        c2.push(.Some(samples[4u64 - i].clone()))
+        c3.push(.Some((i.to_i32() * 10i32 - 20i32).to_i8()))
+        c4.push(.Some((i.to_i32() * 1000i32 - 2000i32).to_i16()))
+        i += 1u64
+    }
+
+    let cols: Vec<ColumnInput> = Vec.new()
+    cols.push(.Long { values: move c0 })
+    cols.push(.StringDirect { values: move c1 })
+    cols.push(.StringDictionary { values: move c2 })
+    cols.push(.Byte { values: move c3 })
+    cols.push(.Short { values: move c4 })
+    w.write_stripe(move cols)?
+    let bytes: Vec<u8> = w.finish()?
+
+    let reader: OrcReader = OrcReader.open(bytes.view_of())?
+    let r0: Vec<Option<i64>> = reader.read_i64_column(0u64, 1u32)?
+    let r1: Vec<Option<str>> = reader.read_string_column(0u64, 2u32)?
+    let r2: Vec<Option<str>> = reader.read_string_column(0u64, 3u32)?
+    assert r0.len() == 5u64 && r0[0u64].is_none() && r0[4u64].is_none()
+    if r1.get_view(1u64) is .Some(s1) { assert s1 == .Some("São Paulo") } else { assert false }
+    if r1.get_view(2u64) is .Some(s2) { assert s2 == .Some("日本語") } else { assert false }
+    if r1.get_view(3u64) is .Some(s3) { assert s3 == .Some("💯") } else { assert false }
+    if r2.get_view(0u64) is .Some(d0) { assert d0 == .Some("ORC") } else { assert false }
+    if r2.get_view(4u64) is .Some(d4) { assert d4 == .Some("") } else { assert false }
+
+    // Also decode BYTE and SHORT via zero-alloc OrcFileView
+    let fv: OrcFileView = OrcFileView.parse(bytes.view_of(), OrcLimits.default())?
+    assert fv.column_type_kind(4u32)? == .Byte
+    assert fv.column_type_kind(5u32)? == .Short
+    let it: StripeInfoIter = fv.stripes()
+    let .Some(si) = it.next()? else { assert false; return }
+    let sv: StripeView = fv.open_stripe(si)?
+    let pb: [bool; 5] = [false; 5]
+    let vb: [i8; 5] = [0i8; 5]
+    let _ = decode_byte_column_into(sv.column_streams(4u32)?, 5u64, mut pb, mut vb)?
+    assert vb[0u64] == -20i8 && vb[4u64] == 20i8
+    let vs: [i16; 5] = [0i16; 5]
+    let _ = decode_i16_column_into(sv.column_streams(5u32)?, 5u64, mut pb, mut vs)?
+    assert vs[0u64] == -2000i16 && vs[4u64] == 2000i16
+}
+
+test "schema_depth_and_structural_validation_errors" {
+    // Deep chain of LIST types exceeding max_schema_depth = 4
+    let deep: Vec<OrcType> = Vec.new()
+    let i: u32 = 0u32
+    while i < 6u32 {
+        let sub: Vec<u32> = Vec.new()
+        sub.push(i + 1u32)
+        deep.push(OrcType {
+            kind: .List,
+            subtypes: move sub,
+            field_names: Vec.new(),
+            maximum_length: .None,
+            precision: .None,
+            scale: .None,
+            attributes: Vec.new(),
+        })
+        i += 1u32
+    }
+    deep.push(OrcType.primitive(.Int))
+    let too_deep: bool = try { validate_orc_schema(deep.view_of(), 4u32)?; false } catch { OrcError.LimitExceeded { .. } => true, _ => ? }
+    assert too_deep
+    // Same schema passes with depth limit 8
+    validate_orc_schema(deep.view_of(), 8u32)?
+
+    // Struct with mismatched field_names vs subtypes must fail InvalidSchema
+    let bad_s: Vec<OrcType> = Vec.new()
+    let sub_s: Vec<u32> = Vec.new()
+    sub_s.push(1u32)
+    bad_s.push(OrcType {
+        kind: .Struct,
+        subtypes: move sub_s,
+        field_names: Vec.new(),
+        maximum_length: .None,
+        precision: .None,
+        scale: .None,
+        attributes: Vec.new(),
+    })
+    bad_s.push(OrcType.primitive(.Long))
+    let bad_ok: bool = try { validate_orc_schema(bad_s.view_of(), 16u32)?; false } catch { OrcError.InvalidSchema => true, _ => ? }
+    assert bad_ok
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_paths() -> bool fails { OrcError } {
+    let r1: bool = try { let _ = OrcFileView.parse([], OrcLimits.default())?; false } catch { OrcError.Truncated { .. } => true, _ => ? }
+    let bad: [u8; 8] = [0x00u8; 8]
+    let r2: bool = try { let _ = OrcFileView.parse(bad, OrcLimits.default())?; false } catch { OrcError.InvalidMagic => true, _ => ? }
+    r1 && r2
+}
+
+test "zero_alloc_error_paths_budget_proven" {
+    assert zero_alloc_error_paths()?
+}

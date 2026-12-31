@@ -1,0 +1,446 @@
+/// High-level owned Apache ORC file & stripe reader supporting all compression codecs
+/// (`NONE`, `ZLIB`, `SNAPPY`, `LZ4`), schema inspection, `RowIndex` / `BloomFilterIndex`
+/// decoding, and typed column extraction across all 19 ORC data types.
+///
+/// For zero-allocation scanning of uncompressed (`CompressionKind::None`) files, use
+/// `OrcFileView` / `StripeView` directly from `tail.blood` + `columns.blood`.
+namespace orc_columnar
+
+/// Owned decompressed column streams ready for typed decoding on any compression codec.
+pub struct OwnedColumnStreams {
+    pub column_id: u32
+    pub encoding: ColumnEncoding
+    pub present: Option<Vec<u8>>
+    pub data: Option<Vec<u8>>
+    pub length: Option<Vec<u8>>
+    pub dictionary_data: Option<Vec<u8>>
+    pub secondary: Option<Vec<u8>>
+    pub row_index: Option<Vec<u8>>
+    pub bloom_filter: Option<Vec<u8>>
+}
+
+/// Borrow an `OwnedColumnStreams` as a zero-copy `ColumnStreams` descriptor.
+pub fn OwnedColumnStreams.as_view(s: OwnedColumnStreams) -> ColumnStreams from { s } {
+    let present_v: Option<[u8]> = if s.present is .Some(v) { .Some(v.view_of()) } else { .None }
+    let data_v: Option<[u8]> = if s.data is .Some(v) { .Some(v.view_of()) } else { .None }
+    let length_v: Option<[u8]> = if s.length is .Some(v) { .Some(v.view_of()) } else { .None }
+    let dict_v: Option<[u8]> = if s.dictionary_data is .Some(v) { .Some(v.view_of()) } else { .None }
+    let sec_v: Option<[u8]> = if s.secondary is .Some(v) { .Some(v.view_of()) } else { .None }
+    let ri_v: Option<[u8]> = if s.row_index is .Some(v) { .Some(v.view_of()) } else { .None }
+    let bf_v: Option<[u8]> = if s.bloom_filter is .Some(v) { .Some(v.view_of()) } else { .None }
+    ColumnStreams {
+        column_id: s.column_id,
+        encoding: s.encoding,
+        has_encoding: true,
+        present: present_v,
+        data: data_v,
+        length: length_v,
+        dictionary_data: dict_v,
+        secondary: sec_v,
+        row_index: ri_v,
+        bloom_filter: bf_v,
+    }
+}
+
+/// High-level Apache ORC file reader supporting `NONE`, `ZLIB`, `SNAPPY`, and `LZ4`.
+pub struct OrcReader {
+    pub raw: Vec<u8>
+    pub tail: OrcFileTail
+}
+
+/// Open an ORC file from bytes with explicit `OrcLimits`.
+pub fn OrcReader.open_with_limits(data: [u8], limits: OrcLimits) -> OrcReader fails { OrcError } {
+    let tail: OrcFileTail = parse_orc_file_tail(data, limits)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    OrcReader { raw: std.bytes.Bytes.into_vec(move b), tail: move tail }
+}
+
+/// Open an ORC file from bytes using `OrcLimits.default()`.
+pub fn OrcReader.open(data: [u8]) -> OrcReader fails { OrcError } {
+    OrcReader.open_with_limits(data, OrcLimits.default())?
+}
+
+pub fn OrcReader.num_stripes(r: OrcReader) -> u64 {
+    r.tail.footer.stripes.len()
+}
+
+pub fn OrcReader.num_rows(r: OrcReader) -> u64 {
+    r.tail.footer.number_of_rows
+}
+
+pub fn OrcReader.compression(r: OrcReader) -> CompressionKind {
+    r.tail.postscript.compression
+}
+
+pub fn OrcReader.stripe_info(r: OrcReader, stripe_idx: u64) -> StripeInfo fails { OrcError } {
+    if stripe_idx >= r.tail.footer.stripes.len() {
+        fail .InvalidStripeBounds
+    }
+    r.tail.footer.stripes[stripe_idx]
+}
+
+/// Decode the `StripeFooter` for stripe `stripe_idx`.
+pub fn OrcReader.read_stripe_footer(r: OrcReader, stripe_idx: u64) -> StripeFooter fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let off: u64 = info.footer_offset()?
+    let end: u64 = checked_add_u64(off, info.footer_length)?
+    if end > r.raw.len() {
+        fail .InvalidStripeBounds
+    }
+    let sf_raw: Vec<u8> = decompress_orc_stream(
+        r.raw.view_of()[off..end],
+        r.tail.postscript.compression,
+        r.tail.limits.max_decompressed_bytes,
+    )?
+    decode_stripe_footer(sf_raw.view_of(), r.tail.limits)?
+}
+
+/// Extract and decompress all streams belonging to `column_id` inside `stripe_idx`.
+pub fn OrcReader.read_column_streams(
+    r: OrcReader,
+    stripe_idx: u64,
+    column_id: u32,
+) -> OwnedColumnStreams fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let sf: StripeFooter = r.read_stripe_footer(stripe_idx)?
+    if column_id.to_u64() >= sf.columns.len() {
+        fail .MissingColumn { column_id }
+    }
+    let encoding: ColumnEncoding = sf.columns[column_id.to_u64()]
+    let comp: CompressionKind = r.tail.postscript.compression
+    let max_bytes: u64 = r.tail.limits.max_decompressed_bytes
+    let body_end: u64 = info.footer_offset()?
+
+    let present: Option<Vec<u8>> = .None
+    let data: Option<Vec<u8>> = .None
+    let length: Option<Vec<u8>> = .None
+    let dictionary_data: Option<Vec<u8>> = .None
+    let secondary: Option<Vec<u8>> = .None
+    let row_index: Option<Vec<u8>> = .None
+    let bloom_filter: Option<Vec<u8>> = .None
+
+    let stream_off: u64 = info.offset
+    let i: u64 = 0u64
+    while i < sf.streams.len() {
+        let desc: StreamDesc = sf.streams[i]
+        let next_off: u64 = checked_add_u64(stream_off, desc.length)?
+        if next_off > body_end {
+            fail .InvalidStripeBounds
+        }
+        if desc.column == column_id {
+            let dec: Vec<u8> = decompress_orc_stream(r.raw.view_of()[stream_off..next_off], comp, max_bytes)?
+            match desc.kind {
+                .Present => present = .Some(move dec),
+                .Data => data = .Some(move dec),
+                .Length => length = .Some(move dec),
+                .DictionaryData => dictionary_data = .Some(move dec),
+                .Secondary => secondary = .Some(move dec),
+                .RowIndex => row_index = .Some(move dec),
+                .BloomFilter | .BloomFilterUtf8 => bloom_filter = .Some(move dec),
+                _ => {}
+            }
+        }
+        stream_off = next_off
+        i += 1u64
+    }
+
+    OwnedColumnStreams {
+        column_id,
+        encoding,
+        present: move present,
+        data: move data,
+        length: move length,
+        dictionary_data: move dictionary_data,
+        secondary: move secondary,
+        row_index: move row_index,
+        bloom_filter: move bloom_filter,
+    }
+}
+
+/// Read an entire `LONG` (`i64`) column from `stripe_idx` as `Vec<Option<i64>>`.
+pub fn OrcReader.read_i64_column(r: OrcReader, stripe_idx: u64, column_id: u32) -> Vec<Option<i64>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let present: Vec<bool> = Vec.filled(n, true)
+    let vals: Vec<i64> = Vec.filled(n, 0i64)
+    let _ = decode_i64_column_into(owned.as_view(), n, mut present.slice_mut(0u64, n), mut vals.slice_mut(0u64, n))?
+    let out: Vec<Option<i64>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if present[i] { out.push(.Some(vals[i])) } else { out.push(.None) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read an entire `INT` / `DATE` (`i32`) column from `stripe_idx` as `Vec<Option<i32>>`.
+pub fn OrcReader.read_i32_column(r: OrcReader, stripe_idx: u64, column_id: u32) -> Vec<Option<i32>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let present: Vec<bool> = Vec.filled(n, true)
+    let vals: Vec<i32> = Vec.filled(n, 0i32)
+    let _ = decode_i32_column_into(owned.as_view(), n, mut present.slice_mut(0u64, n), mut vals.slice_mut(0u64, n))?
+    let out: Vec<Option<i32>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if present[i] { out.push(.Some(vals[i])) } else { out.push(.None) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read an entire `FLOAT` (`f32`) column from `stripe_idx` as `Vec<Option<f32>>`.
+pub fn OrcReader.read_f32_column(r: OrcReader, stripe_idx: u64, column_id: u32) -> Vec<Option<f32>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let present: Vec<bool> = Vec.filled(n, true)
+    let vals: Vec<f32> = Vec.filled(n, 0.0f32)
+    let _ = decode_f32_column_into(owned.as_view(), n, mut present.slice_mut(0u64, n), mut vals.slice_mut(0u64, n))?
+    let out: Vec<Option<f32>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if present[i] { out.push(.Some(vals[i])) } else { out.push(.None) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read an entire `DOUBLE` (`f64`) column from `stripe_idx` as `Vec<Option<f64>>`.
+pub fn OrcReader.read_f64_column(r: OrcReader, stripe_idx: u64, column_id: u32) -> Vec<Option<f64>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let present: Vec<bool> = Vec.filled(n, true)
+    let vals: Vec<f64> = Vec.filled(n, 0.0f64)
+    let _ = decode_f64_column_into(owned.as_view(), n, mut present.slice_mut(0u64, n), mut vals.slice_mut(0u64, n))?
+    let out: Vec<Option<f64>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if present[i] { out.push(.Some(vals[i])) } else { out.push(.None) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read an entire `BOOLEAN` column from `stripe_idx` as `Vec<Option<bool>>`.
+pub fn OrcReader.read_bool_column(r: OrcReader, stripe_idx: u64, column_id: u32) -> Vec<Option<bool>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let present: Vec<bool> = Vec.filled(n, true)
+    let vals: Vec<bool> = Vec.filled(n, false)
+    let _ = decode_bool_column_into(owned.as_view(), n, mut present.slice_mut(0u64, n), mut vals.slice_mut(0u64, n))?
+    let out: Vec<Option<bool>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if present[i] { out.push(.Some(vals[i])) } else { out.push(.None) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read an entire `STRING`/`VARCHAR`/`CHAR` column (both `DIRECT`/`DIRECT_V2` and `DICTIONARY`/`DICTIONARY_V2`)
+/// from `stripe_idx` as `Vec<Option<str>>`.
+pub fn OrcReader.read_string_column(r: OrcReader, stripe_idx: u64, column_id: u32) -> Vec<Option<str>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let view: ColumnStreams = owned.as_view()
+    let present: Vec<bool> = Vec.filled(n, true)
+    let out: Vec<Option<str>> = Vec.with_capacity(n)
+
+    if owned.encoding.kind.is_dictionary() {
+        let dsz: u64 = owned.encoding.dictionary_size.to_u64()
+        let need_tmp: u64 = if dsz > n { dsz } else { n }
+        let dict_offs: Vec<u32> = Vec.filled(dsz, 0u32)
+        let dict_lens: Vec<u32> = Vec.filled(dsz, 0u32)
+        let idxs: Vec<u32> = Vec.filled(n, 0u32)
+        let tmp: Vec<i32> = Vec.filled(need_tmp, 0i32)
+        let (dict_bytes, _, _): ([u8], u64, u64) = decode_string_dict_into(
+            view,
+            n,
+            mut present.slice_mut(0u64, n),
+            mut dict_offs.slice_mut(0u64, dsz),
+            mut dict_lens.slice_mut(0u64, dsz),
+            mut idxs.slice_mut(0u64, n),
+            mut tmp.slice_mut(0u64, need_tmp),
+        )?
+        let i: u64 = 0u64
+        while i < n {
+            if present[i] {
+                let d: u64 = idxs[i].to_u64()
+                let off: u64 = dict_offs[d].to_u64()
+                let len: u64 = dict_lens[d].to_u64()
+                let s: str = std.text.from_utf8_slice(dict_bytes[off..off + len]) catch {
+                    std.Malformed { .. } => fail .InvalidUtf8,
+                }
+                out.push(.Some(move s))
+            } else {
+                out.push(.None)
+            }
+            i += 1u64
+        }
+    } else {
+        let offs: Vec<u32> = Vec.filled(n, 0u32)
+        let lens: Vec<u32> = Vec.filled(n, 0u32)
+        let tmp: Vec<i32> = Vec.filled(n, 0i32)
+        let (raw_bytes, _): ([u8], u64) = decode_string_direct_into(
+            view,
+            n,
+            mut present.slice_mut(0u64, n),
+            mut offs.slice_mut(0u64, n),
+            mut lens.slice_mut(0u64, n),
+            mut tmp.slice_mut(0u64, n),
+        )?
+        let i: u64 = 0u64
+        while i < n {
+            if present[i] {
+                let off: u64 = offs[i].to_u64()
+                let len: u64 = lens[i].to_u64()
+                let s: str = std.text.from_utf8_slice(raw_bytes[off..off + len]) catch {
+                    std.Malformed { .. } => fail .InvalidUtf8,
+                }
+                out.push(.Some(move s))
+            } else {
+                out.push(.None)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Read an entire `BINARY` column from `stripe_idx` as `Vec<Option<Vec<u8>>>`.
+pub fn OrcReader.read_binary_column(r: OrcReader, stripe_idx: u64, column_id: u32) -> Vec<Option<Vec<u8>>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let present: Vec<bool> = Vec.filled(n, true)
+    let offs: Vec<u32> = Vec.filled(n, 0u32)
+    let lens: Vec<u32> = Vec.filled(n, 0u32)
+    let tmp: Vec<i32> = Vec.filled(n, 0i32)
+    let (raw_bytes, _): ([u8], u64) = decode_string_direct_into(
+        owned.as_view(),
+        n,
+        mut present.slice_mut(0u64, n),
+        mut offs.slice_mut(0u64, n),
+        mut lens.slice_mut(0u64, n),
+        mut tmp.slice_mut(0u64, n),
+    )?
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if present[i] {
+            let off: u64 = offs[i].to_u64()
+            let len: u64 = lens[i].to_u64()
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            b.push_bytes(raw_bytes[off..off + len])
+            out.push(.Some(std.bytes.Bytes.into_vec(move b)))
+        } else {
+            out.push(.None)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Read an entire `TIMESTAMP` / `TIMESTAMP_INSTANT` column from `stripe_idx`.
+pub fn OrcReader.read_timestamp_column(
+    r: OrcReader,
+    stripe_idx: u64,
+    column_id: u32,
+) -> Vec<Option<OrcTimestamp>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let present: Vec<bool> = Vec.filled(n, true)
+    let vals: Vec<OrcTimestamp> = Vec.filled(n, OrcTimestamp { seconds: 0i64, nanos: 0u32 })
+    let tmp_s: Vec<i64> = Vec.filled(n, 0i64)
+    let tmp_n: Vec<i64> = Vec.filled(n, 0i64)
+    let _ = decode_timestamp_column_into(
+        owned.as_view(),
+        n,
+        ORC_EPOCH_SECONDS,
+        mut present.slice_mut(0u64, n),
+        mut vals.slice_mut(0u64, n),
+        mut tmp_s.slice_mut(0u64, n),
+        mut tmp_n.slice_mut(0u64, n),
+    )?
+    let out: Vec<Option<OrcTimestamp>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if present[i] { out.push(.Some(vals[i])) } else { out.push(.None) }
+        i += 1u64
+    }
+    out
+}
+
+/// Read an entire `DECIMAL` column from `stripe_idx` using its schema scale.
+pub fn OrcReader.read_decimal_column(
+    r: OrcReader,
+    stripe_idx: u64,
+    column_id: u32,
+) -> Vec<Option<OrcDecimal>> fails { OrcError } {
+    let info: StripeInfo = r.stripe_info(stripe_idx)?
+    let n: u64 = info.number_of_rows
+    if column_id.to_u64() >= r.tail.footer.types.len() {
+        fail .MissingColumn { column_id }
+    }
+    let scale: i32 = if r.tail.footer.types.get_view(column_id.to_u64()) is .Some(ty) {
+        match ty.scale {
+            .Some(s) => s.to_i32(),
+            .None => 0i32,
+        }
+    } else {
+        0i32
+    }
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    let present: Vec<bool> = Vec.filled(n, true)
+    let vals: Vec<OrcDecimal> = Vec.filled(n, OrcDecimal { hi: 0i64, lo: 0u64, scale })
+    let tmp_sc: Vec<i32> = Vec.filled(n, 0i32)
+    let _ = decode_decimal_column_into(
+        owned.as_view(),
+        n,
+        scale,
+        mut present.slice_mut(0u64, n),
+        mut vals.slice_mut(0u64, n),
+        mut tmp_sc.slice_mut(0u64, n),
+    )?
+    let out: Vec<Option<OrcDecimal>> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if present[i] { out.push(.Some(vals[i])) } else { out.push(.None) }
+        i += 1u64
+    }
+    out
+}
+
+/// Decode `RowIndex` for `column_id` inside `stripe_idx` (if present).
+pub fn OrcReader.read_row_index(
+    r: OrcReader,
+    stripe_idx: u64,
+    column_id: u32,
+) -> Option<RowIndex> fails { OrcError } {
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    if owned.row_index is .Some(raw) {
+        return .Some(decode_row_index(raw.view_of())?)
+    }
+    .None
+}
+
+/// Decode `BloomFilterIndex` for `column_id` inside `stripe_idx` (if present).
+pub fn OrcReader.read_bloom_filter_index(
+    r: OrcReader,
+    stripe_idx: u64,
+    column_id: u32,
+) -> Option<BloomFilterIndex> fails { OrcError } {
+    let owned: OwnedColumnStreams = r.read_column_streams(stripe_idx, column_id)?
+    if owned.bloom_filter is .Some(raw) {
+        return .Some(decode_bloom_filter_index(raw.view_of())?)
+    }
+    .None
+}

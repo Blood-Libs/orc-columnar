@@ -1,0 +1,1227 @@
+/// Canonical Apache ORC v1 (`version = [0, 12]`) Writer over `std.bytes.Bytes`.
+///
+/// Emits 100% spec-compliant ORC v1 files readable by `datafusion-contrib/orc-rust`,
+/// Apache ORC Java/C++, DuckDB, and PyArrow:
+/// - Leading `"ORC"` magic (3 bytes)
+/// - Multiple stripes with `PRESENT`, `DATA`, `LENGTH`, `DICTIONARY_DATA`, `SECONDARY` streams
+/// - Adaptive Integer RLE v2 (ShortRepeat, Direct, PatchedBase, Delta), Byte RLE, Boolean RLE
+/// - Both `DIRECT_V2` and lexicographically sorted `DICTIONARY_V2` string encodings
+/// - `CompressionKind::None`, `Zlib` (raw RFC 1951 deflate), `Snappy`, and `Lz4`
+/// - Per-stripe (`Metadata`) and file-level (`Footer`) `ColumnStatistics` (`numberOfValues`,
+///   `hasNull`, min/max/sum for ints/doubles/strings/dates/binaries/booleans)
+/// - `StripeFooter`, `Metadata`, `Footer`, `PostScript` (`magic = "ORC"`), and 1-byte `psLen`
+namespace orc_columnar
+
+/// Writer configuration options.
+@derive(Copy, Eq, Show)
+pub struct OrcWriterConfig {
+    pub compression: CompressionKind
+    pub compression_block_size: u64
+    pub row_index_stride: u32
+}
+
+pub fn OrcWriterConfig.default() -> OrcWriterConfig {
+    OrcWriterConfig {
+        compression: .None,
+        compression_block_size: DEFAULT_COMPRESSION_BLOCK_SIZE,
+        row_index_stride: 10_000u32,
+    }
+}
+
+pub fn OrcWriterConfig.zlib(block_size: u64) -> OrcWriterConfig {
+    OrcWriterConfig {
+        compression: .Zlib,
+        compression_block_size: block_size,
+        row_index_stride: 10_000u32,
+    }
+}
+
+/// One top-level field specification in an `OrcWriter` root `STRUCT` schema.
+pub struct OrcFieldSpec {
+    pub name: str
+    pub kind: TypeKind
+    pub precision: u32
+    pub scale: u32
+    pub max_length: u32
+}
+
+pub fn OrcFieldSpec.simple(name: str, kind: TypeKind) -> OrcFieldSpec {
+    OrcFieldSpec { name: name.clone(), kind, precision: 0u32, scale: 0u32, max_length: 0u32 }
+}
+
+pub fn OrcFieldSpec.decimal(name: str, precision: u32, scale: u32) -> OrcFieldSpec {
+    OrcFieldSpec { name: name.clone(), kind: .Decimal, precision, scale, max_length: 0u32 }
+}
+
+/// Buffered column payload for a single stripe being assembled in `StripeBuilder`.
+pub enum ColumnInput {
+    Boolean { pub values: Vec<Option<bool>> }
+    Byte { pub values: Vec<Option<i8>> }
+    Short { pub values: Vec<Option<i16>> }
+    Int { pub values: Vec<Option<i32>> }
+    Long { pub values: Vec<Option<i64>> }
+    Float { pub values: Vec<Option<f32>> }
+    Double { pub values: Vec<Option<f64>> }
+    StringDirect { pub values: Vec<Option<str>> }
+    StringDictionary { pub values: Vec<Option<str>> }
+    Binary { pub values: Vec<Option<Vec<u8>>> }
+    Date { pub values: Vec<Option<i32>> }
+    Timestamp { pub values: Vec<Option<OrcTimestamp>> }
+    Decimal { pub values: Vec<Option<OrcDecimal>> }
+}
+
+pub fn ColumnInput.len(inp: ColumnInput) -> u64 {
+    match inp {
+        .Boolean { values } => values.len(),
+        .Byte { values } => values.len(),
+        .Short { values } => values.len(),
+        .Int { values } => values.len(),
+        .Long { values } => values.len(),
+        .Float { values } => values.len(),
+        .Double { values } => values.len(),
+        .StringDirect { values } => values.len(),
+        .StringDictionary { values } => values.len(),
+        .Binary { values } => values.len(),
+        .Date { values } => values.len(),
+        .Timestamp { values } => values.len(),
+        .Decimal { values } => values.len(),
+    }
+}
+
+priv struct EncodedStream {
+    pub kind: StreamKind
+    pub bytes: Vec<u8>
+}
+
+/// Encoded streams + encoding + statistics produced for one column in a stripe.
+priv struct EncodedColumnResult {
+    pub encoding: ColumnEncoding
+    pub streams: Vec<EncodedStream>
+    pub stats: ColumnStatistics
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let al: u64 = a.len()
+    let bl: u64 = b.len()
+    let min_l: u64 = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i < min_l {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+        i += 1u64
+    }
+    if al < bl { return .Less }
+    if al > bl { return .Greater }
+    .Equal
+}
+
+priv fn encode_present_if_needed(has_null: bool, present: [bool]) -> Option<Vec<u8>> {
+    if !has_null {
+        return .None
+    }
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bool_rle(present, mut pb)
+    .Some(std.bytes.Bytes.into_vec(move pb))
+}
+
+priv fn encode_column_input(inp: ColumnInput, field_spec: OrcFieldSpec) -> EncodedColumnResult fails { OrcError } {
+    match inp {
+        .Boolean { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let non_null: Vec<bool> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let true_cnt: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(b) => {
+                        present.push(true)
+                        non_null.push(b)
+                        if b { true_cnt += 1u64 }
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let db: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_bool_rle(non_null.view_of(), mut db)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move db) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(non_null.len(), has_null)
+            let counts: Vec<u64> = Vec.new()
+            counts.push(true_cnt)
+            stats.bucket_statistics = .Some(BucketStatistics { count: move counts })
+            EncodedColumnResult {
+                encoding: ColumnEncoding.direct(),
+                streams: move streams,
+                stats: move stats,
+            }
+        }
+        .Byte { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let raw_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            let has_null: bool = false
+            let has_val: bool = false
+            let min_v: i64 = 0i64
+            let max_v: i64 = 0i64
+            let sum_v: i64 = 0i64
+            let sum_ok: bool = true
+            let nn: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(v) => {
+                        present.push(true)
+                        raw_bytes.push_byte(v.to_u8())
+                        let v64: i64 = v.to_i64()
+                        if !has_val {
+                            min_v = v64
+                            max_v = v64
+                            has_val = true
+                        } else {
+                            if v64 < min_v { min_v = v64 }
+                            if v64 > max_v { max_v = v64 }
+                        }
+                        if sum_ok {
+                            match try_add_i64(sum_v, v64) {
+                                .Some(ns) => sum_v = ns,
+                                .None => sum_ok = false,
+                            }
+                        }
+                        nn += 1u64
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let db: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_byte_rle(raw_bytes.view_of(), mut db)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move db) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(nn, has_null)
+            if has_val {
+                stats.int_statistics = .Some(IntegerStatistics {
+                    minimum: .Some(min_v),
+                    maximum: .Some(max_v),
+                    sum: if sum_ok { .Some(sum_v) } else { .None },
+                })
+            }
+            EncodedColumnResult {
+                encoding: ColumnEncoding.direct(),
+                streams: move streams,
+                stats: move stats,
+            }
+        }
+        .Short { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let dense: Vec<i32> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let has_val: bool = false
+            let min_v: i64 = 0i64
+            let max_v: i64 = 0i64
+            let sum_v: i64 = 0i64
+            let sum_ok: bool = true
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(v) => {
+                        present.push(true)
+                        // Store zigzag16 in DirectV2 via i16 encoder helper
+                        dense.push(v.to_i32())
+                        let v64: i64 = v.to_i64()
+                        if !has_val {
+                            min_v = v64
+                            max_v = v64
+                            has_val = true
+                        } else {
+                            if v64 < min_v { min_v = v64 }
+                            if v64 > max_v { max_v = v64 }
+                        }
+                        if sum_ok {
+                            match try_add_i64(sum_v, v64) {
+                                .Some(ns) => sum_v = ns,
+                                .None => sum_ok = false,
+                            }
+                        }
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let db: std.bytes.Bytes = std.bytes.Bytes.new()
+            // Encode 16-bit zigzag directly via RLE v2 Direct runs (chunk <= 512)
+            let pos: u64 = 0u64
+            let nn: u64 = dense.len()
+            while pos < nn {
+                let chunk: u64 = if nn - pos > 512u64 { 512u64 } else { nn - pos }
+                let zz: [u64; 512] = [0u64; 512]
+                let k: u64 = 0u64
+                while k < chunk {
+                    zz[k] = zigzag_encode_i16(dense[pos + k].to_i16()).to_u64()
+                    k += 1u64
+                }
+                write_rle_v2_direct_raw(mut db, zz, chunk)
+                pos += chunk
+            }
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move db) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(nn, has_null)
+            if has_val {
+                stats.int_statistics = .Some(IntegerStatistics {
+                    minimum: .Some(min_v),
+                    maximum: .Some(max_v),
+                    sum: if sum_ok { .Some(sum_v) } else { .None },
+                })
+            }
+            EncodedColumnResult { encoding: ColumnEncoding.direct_v2(), streams: move streams, stats: move stats }
+        }
+        .Int { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let dense: Vec<i32> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let has_val: bool = false
+            let min_v: i64 = 0i64
+            let max_v: i64 = 0i64
+            let sum_v: i64 = 0i64
+            let sum_ok: bool = true
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(v) => {
+                        present.push(true)
+                        dense.push(v)
+                        let v64: i64 = v.to_i64()
+                        if !has_val {
+                            min_v = v64
+                            max_v = v64
+                            has_val = true
+                        } else {
+                            if v64 < min_v { min_v = v64 }
+                            if v64 > max_v { max_v = v64 }
+                        }
+                        if sum_ok {
+                            match try_add_i64(sum_v, v64) {
+                                .Some(ns) => sum_v = ns,
+                                .None => sum_ok = false,
+                            }
+                        }
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let db: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i32(dense.view_of(), true, mut db)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move db) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(dense.len(), has_null)
+            if has_val {
+                stats.int_statistics = .Some(IntegerStatistics {
+                    minimum: .Some(min_v),
+                    maximum: .Some(max_v),
+                    sum: if sum_ok { .Some(sum_v) } else { .None },
+                })
+            }
+            EncodedColumnResult { encoding: ColumnEncoding.direct_v2(), streams: move streams, stats: move stats }
+        }
+        .Long { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let dense: Vec<i64> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let has_val: bool = false
+            let min_v: i64 = 0i64
+            let max_v: i64 = 0i64
+            let sum_v: i64 = 0i64
+            let sum_ok: bool = true
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(v) => {
+                        present.push(true)
+                        dense.push(v)
+                        if !has_val {
+                            min_v = v
+                            max_v = v
+                            has_val = true
+                        } else {
+                            if v < min_v { min_v = v }
+                            if v > max_v { max_v = v }
+                        }
+                        if sum_ok {
+                            match try_add_i64(sum_v, v) {
+                                .Some(ns) => sum_v = ns,
+                                .None => sum_ok = false,
+                            }
+                        }
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let db: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i64(dense.view_of(), true, mut db)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move db) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(dense.len(), has_null)
+            if has_val {
+                stats.int_statistics = .Some(IntegerStatistics {
+                    minimum: .Some(min_v),
+                    maximum: .Some(max_v),
+                    sum: if sum_ok { .Some(sum_v) } else { .None },
+                })
+            }
+            EncodedColumnResult { encoding: ColumnEncoding.direct_v2(), streams: move streams, stats: move stats }
+        }
+        .Float { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let db: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 4u64)
+            let has_null: bool = false
+            let has_val: bool = false
+            let min_v: f64 = 0.0f64
+            let max_v: f64 = 0.0f64
+            let sum_v: f64 = 0.0f64
+            let nn: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(v) => {
+                        present.push(true)
+                        db.push_u32_le(v.to_bits())
+                        let vf: f64 = v.to_f64()
+                        if !v.is_nan() {
+                            if !has_val {
+                                min_v = vf
+                                max_v = vf
+                                has_val = true
+                            } else {
+                                if vf < min_v { min_v = vf }
+                                if vf > max_v { max_v = vf }
+                            }
+                            sum_v += vf
+                        }
+                        nn += 1u64
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move db) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(nn, has_null)
+            if has_val {
+                stats.double_statistics = .Some(DoubleStatistics {
+                    minimum: .Some(min_v),
+                    maximum: .Some(max_v),
+                    sum: .Some(sum_v),
+                })
+            }
+            EncodedColumnResult { encoding: ColumnEncoding.direct(), streams: move streams, stats: move stats }
+        }
+        .Double { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let db: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 8u64)
+            let has_null: bool = false
+            let has_val: bool = false
+            let min_v: f64 = 0.0f64
+            let max_v: f64 = 0.0f64
+            let sum_v: f64 = 0.0f64
+            let nn: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(v) => {
+                        present.push(true)
+                        db.push_u64_le(v.to_bits())
+                        if !v.is_nan() {
+                            if !has_val {
+                            min_v = v
+                            max_v = v
+                            has_val = true
+                        } else {
+                                if v < min_v { min_v = v }
+                                if v > max_v { max_v = v }
+                            }
+                            sum_v += v
+                        }
+                        nn += 1u64
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move db) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(nn, has_null)
+            if has_val {
+                stats.double_statistics = .Some(DoubleStatistics {
+                    minimum: .Some(min_v),
+                    maximum: .Some(max_v),
+                    sum: .Some(sum_v),
+                })
+            }
+            EncodedColumnResult { encoding: ColumnEncoding.direct(), streams: move streams, stats: move stats }
+        }
+        .StringDirect { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let data_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let lengths: Vec<i64> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let has_val: bool = false
+            let min_s: str = ""
+            let max_s: str = ""
+            let sum_len: i64 = 0i64
+            let i: u64 = 0u64
+            while i < n {
+                if values.get_view(i) is .Some(opt) {
+                    match opt {
+                        .Some(s) => {
+                            present.push(true)
+                            data_buf.push_str(s)
+                            lengths.push(s.len().to_i64())
+                            sum_len += s.len().to_i64()
+                            if !has_val {
+                                min_s = s.clone()
+                                max_s = s.clone()
+                                has_val = true
+                            } else {
+                                if cmp_str_bytes(s, min_s) == .Less { min_s = s.clone() }
+                                if cmp_str_bytes(s, max_s) == .Greater { max_s = s.clone() }
+                            }
+                        }
+                        .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i64(lengths.view_of(), false, mut lb)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move data_buf) })
+            streams.push(EncodedStream { kind: .Length, bytes: std.bytes.Bytes.into_vec(move lb) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(lengths.len(), has_null)
+            if has_val {
+                stats.string_statistics = .Some(StringStatistics {
+                    minimum: .Some(move min_s),
+                    maximum: .Some(move max_s),
+                    sum: .Some(sum_len),
+                    lower_bound: .None,
+                    upper_bound: .None,
+                })
+            }
+            EncodedColumnResult { encoding: ColumnEncoding.direct_v2(), streams: move streams, stats: move stats }
+        }
+        .StringDictionary { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let uniq_map: Map<str, u32> = Map.new()
+            let dict_strs: Vec<str> = Vec.new()
+            let sum_len: i64 = 0i64
+            let nn: u64 = 0u64
+
+            // Pass 1: collect unique strings
+            let i: u64 = 0u64
+            while i < n {
+                if values.get_view(i) is .Some(opt) {
+                    match opt {
+                        .Some(s) => {
+                            present.push(true)
+                            sum_len += s.len().to_i64()
+                            nn += 1u64
+                            let owned_s: str = s.clone()
+                            if !uniq_map.contains(owned_s.clone()) {
+                                uniq_map.insert(owned_s.clone(), dict_strs.len().to_u32())
+                                dict_strs.push(move owned_s)
+                            }
+                        }
+                        .None => {
+                            present.push(false)
+                            has_null = true
+                        }
+                    }
+                }
+                i += 1u64
+            }
+
+            // Sort dictionary lexicographically by UTF-8 bytes per ORC specification
+            dict_strs.sort_by { a, b => cmp_str_bytes(a, b) }
+
+            let sorted_map: Map<str, u32> = Map.new()
+            let dict_data: std.bytes.Bytes = std.bytes.Bytes.new()
+            let dict_lengths: Vec<i64> = Vec.with_capacity(dict_strs.len())
+            let di: u64 = 0u64
+            while di < dict_strs.len() {
+                if dict_strs.get_view(di) is .Some(ds) {
+                    let owned_ds: str = ds.to_owned()
+                    sorted_map.insert(owned_ds.clone(), di.to_u32())
+                    dict_data.push_str(owned_ds)
+                    dict_lengths.push(ds.len().to_i64())
+                }
+                di += 1u64
+            }
+
+            // Pass 2: emit dictionary index stream for non-null values
+            let indices: Vec<i64> = Vec.with_capacity(nn)
+            let j: u64 = 0u64
+            while j < n {
+                if values.get_view(j) is .Some(opt) {
+                    if opt is .Some(s) {
+                        let idx: u32 = sorted_map.lookup(s) ?? 0u32
+                        indices.push(idx.to_i64())
+                    }
+                }
+                j += 1u64
+            }
+
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let idx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i64(indices.view_of(), false, mut idx_buf)
+            let len_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i64(dict_lengths.view_of(), false, mut len_buf)
+
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move idx_buf) })
+            streams.push(EncodedStream { kind: .Length, bytes: std.bytes.Bytes.into_vec(move len_buf) })
+            streams.push(EncodedStream { kind: .DictionaryData, bytes: std.bytes.Bytes.into_vec(move dict_data) })
+
+            let stats: ColumnStatistics = ColumnStatistics.empty(nn, has_null)
+            if !dict_strs.is_empty() {
+                let min_s: str = dict_strs[0u64].clone()
+                let max_s: str = dict_strs[dict_strs.len() - 1u64].clone()
+                stats.string_statistics = .Some(StringStatistics {
+                    minimum: .Some(move min_s),
+                    maximum: .Some(move max_s),
+                    sum: .Some(sum_len),
+                    lower_bound: .None,
+                    upper_bound: .None,
+                })
+            }
+            EncodedColumnResult {
+                encoding: ColumnEncoding.dictionary_v2(dict_strs.len().to_u32()),
+                streams: move streams,
+                stats: move stats,
+            }
+        }
+        .Binary { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let data_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let lengths: Vec<i64> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let sum_len: i64 = 0i64
+            let i: u64 = 0u64
+            while i < n {
+                if values.get_view(i) is .Some(opt) {
+                    match opt {
+                        .Some(blob) => {
+                            present.push(true)
+                            data_buf.push_bytes(blob.view_of())
+                            lengths.push(blob.len().to_i64())
+                            sum_len += blob.len().to_i64()
+                        }
+                        .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i64(lengths.view_of(), false, mut lb)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move data_buf) })
+            streams.push(EncodedStream { kind: .Length, bytes: std.bytes.Bytes.into_vec(move lb) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(lengths.len(), has_null)
+            stats.binary_statistics = .Some(BinaryStatistics { sum: .Some(sum_len) })
+            EncodedColumnResult { encoding: ColumnEncoding.direct_v2(), streams: move streams, stats: move stats }
+        }
+        .Date { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let dense: Vec<i32> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let has_val: bool = false
+            let min_d: i32 = 0i32
+            let max_d: i32 = 0i32
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(d) => {
+                        present.push(true)
+                        dense.push(d)
+                        if !has_val {
+                            min_d = d
+                            max_d = d
+                            has_val = true
+                        } else {
+                            if d < min_d { min_d = d }
+                            if d > max_d { max_d = d }
+                        }
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let db: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i32(dense.view_of(), true, mut db)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move db) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(dense.len(), has_null)
+            if has_val {
+                stats.date_statistics = .Some(DateStatistics { minimum: .Some(min_d), maximum: .Some(max_d) })
+            }
+            EncodedColumnResult { encoding: ColumnEncoding.direct_v2(), streams: move streams, stats: move stats }
+        }
+        .Timestamp { values } => {
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let secs: Vec<i64> = Vec.with_capacity(n)
+            let nanos: Vec<i64> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(ts) => {
+                        present.push(true)
+                        let (s_rel, n_enc): (i64, u64) = encode_orc_timestamp(ORC_EPOCH_SECONDS, ts)?
+                        secs.push(s_rel)
+                        nanos.push(n_enc.to_i64())
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i64(secs.view_of(), true, mut sb)
+            let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i64(nanos.view_of(), false, mut nb)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move sb) })
+            streams.push(EncodedStream { kind: .Secondary, bytes: std.bytes.Bytes.into_vec(move nb) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(secs.len(), has_null)
+            EncodedColumnResult { encoding: ColumnEncoding.direct_v2(), streams: move streams, stats: move stats }
+        }
+        .Decimal { values } => {
+            let _ = field_spec
+            let n: u64 = values.len()
+            let present: Vec<bool> = Vec.with_capacity(n)
+            let varints: std.bytes.Bytes = std.bytes.Bytes.new()
+            let scales: Vec<i32> = Vec.with_capacity(n)
+            let has_null: bool = false
+            let i: u64 = 0u64
+            while i < n {
+                match values[i] {
+                    .Some(d) => {
+                        present.push(true)
+                        write_decimal_varint_i128(mut varints, d.hi, d.lo)
+                        scales.push(d.scale)
+                    }
+                    .None => {
+                        present.push(false)
+                        has_null = true
+                    }
+                }
+                i += 1u64
+            }
+            let streams: Vec<EncodedStream> = Vec.new()
+            if encode_present_if_needed(has_null, present.view_of()) is .Some(pb) {
+                streams.push(EncodedStream { kind: .Present, bytes: move pb })
+            }
+            let scb: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rle_v2_i32(scales.view_of(), true, mut scb)
+            streams.push(EncodedStream { kind: .Data, bytes: std.bytes.Bytes.into_vec(move varints) })
+            streams.push(EncodedStream { kind: .Secondary, bytes: std.bytes.Bytes.into_vec(move scb) })
+            let stats: ColumnStatistics = ColumnStatistics.empty(scales.len(), has_null)
+            EncodedColumnResult { encoding: ColumnEncoding.direct_v2(), streams: move streams, stats: move stats }
+        }
+    }
+}
+
+/// Canonical Apache ORC v1 file writer (`version = [0, 12]`, `magic = "ORC"`).
+pub struct OrcWriter {
+    pub config: OrcWriterConfig
+    pub fields: Vec<OrcFieldSpec>
+    pub buf: std.bytes.Bytes
+    pub stripes: Vec<StripeInfo>
+    pub stripe_stats: Vec<StripeStatistics>
+    pub user_metadata: Vec<UserMetadataItem>
+    pub total_rows: u64
+    pub has_timestamp_col: bool
+}
+
+/// Create a new `OrcWriter` with the given top-level struct `fields` and `config`.
+pub fn OrcWriter.new(move fields: Vec<OrcFieldSpec>, config: OrcWriterConfig) -> OrcWriter fails { OrcError } {
+    if fields.is_empty() {
+        fail .InvalidWriterInput
+    }
+    let has_ts: bool = false
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields.get_view(i) is .Some(f) {
+            if f.kind == .Timestamp {
+                has_ts = true
+            }
+        }
+        i += 1u64
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Leading magic "ORC" (3 bytes)
+    buf.push_str("ORC")
+    OrcWriter {
+        config,
+        fields: move fields,
+        buf: move buf,
+        stripes: Vec.new(),
+        stripe_stats: Vec.new(),
+        user_metadata: Vec.new(),
+        total_rows: 0u64,
+        has_timestamp_col: has_ts,
+    }
+}
+
+/// Attach custom key-value metadata written to `Footer.metadata`.
+pub fn OrcWriter.add_user_metadata(mut w: OrcWriter, move name: str, move value: Vec<u8>) {
+    w.user_metadata.push(UserMetadataItem { name: move name, value: move value })
+}
+
+/// Encode and append a full stripe from `columns` (one `ColumnInput` per field in schema order).
+pub fn OrcWriter.write_stripe(mut w: OrcWriter, move columns: Vec<ColumnInput>) fails { OrcError } {
+    if columns.len() != w.fields.len() {
+        fail .InvalidWriterInput
+    }
+    let row_count: u64 = 0u64
+    let check_i: u64 = 0u64
+    while check_i < columns.len() {
+        if columns.get_view(check_i) is .Some(col) {
+            let l: u64 = col.len()
+            if check_i == 0u64 {
+                row_count = l
+            } else if l != row_count {
+                fail .InvalidWriterInput
+            }
+        }
+        check_i += 1u64
+    }
+
+    let stripe_offset: u64 = w.buf.len()
+    let data_length: u64 = 0u64
+    let sf_streams: Vec<StreamDesc> = Vec.new()
+    let sf_encodings: Vec<ColumnEncoding> = Vec.new()
+    let col_stats: Vec<ColumnStatistics> = Vec.new()
+
+    // Column 0 is the root STRUCT
+    sf_encodings.push(ColumnEncoding.direct())
+    col_stats.push(ColumnStatistics.empty(row_count, false))
+
+    let col_idx: u64 = 0u64
+    while col_idx < columns.len() {
+        let col_id: u32 = (col_idx + 1u64).to_u32()
+        let spec: OrcFieldSpec = if w.fields.get_view(col_idx) is .Some(f) {
+            OrcFieldSpec {
+                name: f.name.clone(),
+                kind: f.kind,
+                precision: f.precision,
+                scale: f.scale,
+                max_length: f.max_length,
+            }
+        } else {
+            fail .InvalidWriterInput
+        }
+        let .Some(col_inp) = columns.get_view(col_idx) else {
+            fail .InvalidWriterInput
+        }
+        let res: EncodedColumnResult = encode_column_input(col_inp, spec)?
+        sf_encodings.push(res.encoding)
+        col_stats.push(move res.stats)
+
+        let si: u64 = 0u64
+        while si < res.streams.len() {
+            if res.streams.get_view(si) is .Some(es) {
+                let framed: Vec<u8> = compress_orc_stream(
+                    es.bytes.view_of(),
+                    w.config.compression,
+                    w.config.compression_block_size,
+                )?
+                w.buf.push_bytes(framed.view_of())
+                data_length += framed.len()
+                sf_streams.push(StreamDesc { kind: es.kind, column: col_id, length: framed.len() })
+            }
+            si += 1u64
+        }
+        col_idx += 1u64
+    }
+
+    let sf: StripeFooter = StripeFooter {
+        streams: move sf_streams,
+        columns: move sf_encodings,
+        writer_timezone: if w.has_timestamp_col { .Some("UTC") } else { .None },
+    }
+    let sf_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_stripe_footer(sf, mut sf_bytes)
+    let sf_framed: Vec<u8> = compress_orc_stream(
+        sf_bytes.view_of(),
+        w.config.compression,
+        w.config.compression_block_size,
+    )?
+    let footer_length: u64 = sf_framed.len()
+    w.buf.push_bytes(sf_framed.view_of())
+
+    w.stripes.push(StripeInfo {
+        offset: stripe_offset,
+        index_length: 0u64,
+        data_length,
+        footer_length,
+        number_of_rows: row_count,
+        encrypt_stripe_id: 0u64,
+    })
+    w.stripe_stats.push(StripeStatistics { col_stats: move col_stats })
+    w.total_rows += row_count
+}
+
+priv fn merge_col_stats(stripes: [StripeStatistics], col_idx: u64, total_rows: u64) -> ColumnStatistics {
+    if col_idx == 0u64 {
+        return ColumnStatistics.empty(total_rows, false)
+    }
+    let num_vals: u64 = 0u64
+    let has_null: bool = false
+    let has_int: bool = false
+    let int_min: i64 = 0i64
+    let int_max: i64 = 0i64
+    let int_sum: i64 = 0i64
+    let int_sum_ok: bool = true
+
+    let has_dbl: bool = false
+    let dbl_min: f64 = 0.0f64
+    let dbl_max: f64 = 0.0f64
+    let dbl_sum: f64 = 0.0f64
+
+    let has_str: bool = false
+    let str_min: str = ""
+    let str_max: str = ""
+    let str_sum: i64 = 0i64
+
+    let has_date: bool = false
+    let date_min: i32 = 0i32
+    let date_max: i32 = 0i32
+
+    let has_bin: bool = false
+    let bin_sum: i64 = 0i64
+
+    let has_bkt: bool = false
+    let bkt_true: u64 = 0u64
+
+    let s: u64 = 0u64
+    while s < stripes.len() {
+        let ss: view StripeStatistics = stripes[s]
+        if ss.col_stats.get_view(col_idx) is .Some(cs) {
+                num_vals += cs.number_of_values
+                if cs.has_null { has_null = true }
+                if cs.int_statistics is .Some(ist) {
+                    if ist.minimum is .Some(mn) {
+                        if !has_int {
+                            int_min = mn
+                            int_max = mn
+                            has_int = true
+                        } else if mn < int_min {
+                            int_min = mn
+                        }
+                    }
+                    if ist.maximum is .Some(mx) {
+                        if mx > int_max { int_max = mx }
+                    }
+                    if int_sum_ok {
+                        if ist.sum is .Some(sm) {
+                            match try_add_i64(int_sum, sm) {
+                                .Some(ns) => int_sum = ns,
+                                .None => int_sum_ok = false,
+                            }
+                        } else {
+                            int_sum_ok = false
+                        }
+                    }
+                }
+                if cs.double_statistics is .Some(dst) {
+                    if dst.minimum is .Some(mn) {
+                        if !has_dbl {
+                            dbl_min = mn
+                            dbl_max = mn
+                            has_dbl = true
+                        } else if mn < dbl_min {
+                            dbl_min = mn
+                        }
+                    }
+                    if dst.maximum is .Some(mx) {
+                        if mx > dbl_max { dbl_max = mx }
+                    }
+                    if dst.sum is .Some(sm) { dbl_sum += sm }
+                }
+                if cs.string_statistics is .Some(sst) {
+                    if sst.minimum is .Some(mn) {
+                        if !has_str {
+                            str_min = mn.clone()
+                            str_max = mn.clone()
+                            has_str = true
+                        } else if cmp_str_bytes(mn, str_min) == .Less {
+                            str_min = mn.clone()
+                        }
+                    }
+                    if sst.maximum is .Some(mx) {
+                        if cmp_str_bytes(mx, str_max) == .Greater {
+                            str_max = mx.clone()
+                        }
+                    }
+                    if sst.sum is .Some(sm) { str_sum += sm }
+                }
+                if cs.date_statistics is .Some(dt) {
+                    if dt.minimum is .Some(mn) {
+                        if !has_date {
+                            date_min = mn
+                            date_max = mn
+                            has_date = true
+                        } else if mn < date_min {
+                            date_min = mn
+                        }
+                    }
+                    if dt.maximum is .Some(mx) {
+                        if mx > date_max { date_max = mx }
+                    }
+                }
+                if cs.binary_statistics is .Some(bs) {
+                    has_bin = true
+                    if bs.sum is .Some(sm) { bin_sum += sm }
+                }
+                if cs.bucket_statistics is .Some(bk) {
+                    has_bkt = true
+                    if !bk.count.is_empty() { bkt_true += bk.count[0u64] }
+                }
+        }
+        s += 1u64
+    }
+
+    let out: ColumnStatistics = ColumnStatistics.empty(num_vals, has_null)
+    if has_int {
+        out.int_statistics = .Some(IntegerStatistics {
+            minimum: .Some(int_min),
+            maximum: .Some(int_max),
+            sum: if int_sum_ok { .Some(int_sum) } else { .None },
+        })
+    }
+    if has_dbl {
+        out.double_statistics = .Some(DoubleStatistics {
+            minimum: .Some(dbl_min),
+            maximum: .Some(dbl_max),
+            sum: .Some(dbl_sum),
+        })
+    }
+    if has_str {
+        out.string_statistics = .Some(StringStatistics {
+            minimum: .Some(move str_min),
+            maximum: .Some(move str_max),
+            sum: .Some(str_sum),
+            lower_bound: .None,
+            upper_bound: .None,
+        })
+    }
+    if has_date {
+        out.date_statistics = .Some(DateStatistics {
+            minimum: .Some(date_min),
+            maximum: .Some(date_max),
+        })
+    }
+    if has_bin {
+        out.binary_statistics = .Some(BinaryStatistics { sum: .Some(bin_sum) })
+    }
+    if has_bkt {
+        let counts: Vec<u64> = Vec.new()
+        counts.push(bkt_true)
+        out.bucket_statistics = .Some(BucketStatistics { count: move counts })
+    }
+    out
+}
+
+/// Finalize the ORC v1 file (writes `Metadata`, `Footer`, `PostScript`, and trailing `psLen` byte).
+pub fn OrcWriter.finish(move w: OrcWriter) -> Vec<u8> fails { OrcError } {
+    let content_length: u64 = w.buf.len()
+
+    // Build schema types list (index 0 = root STRUCT, 1..=N = fields)
+    let types: Vec<OrcType> = Vec.with_capacity(w.fields.len() + 1u64)
+    let subtypes: Vec<u32> = Vec.with_capacity(w.fields.len())
+    let field_names: Vec<str> = Vec.with_capacity(w.fields.len())
+    let fi: u64 = 0u64
+    while fi < w.fields.len() {
+        subtypes.push((fi + 1u64).to_u32())
+        if w.fields.get_view(fi) is .Some(f) {
+            field_names.push(f.name.clone())
+        }
+        fi += 1u64
+    }
+    types.push(OrcType {
+        kind: .Struct,
+        subtypes: move subtypes,
+        field_names: move field_names,
+        maximum_length: .None,
+        precision: .None,
+        scale: .None,
+        attributes: Vec.new(),
+    })
+
+    let fi2: u64 = 0u64
+    while fi2 < w.fields.len() {
+        if w.fields.get_view(fi2) is .Some(f) {
+            let t: OrcType = OrcType.primitive(f.kind)
+            if f.kind == .Decimal {
+                t.precision = .Some(f.precision)
+                t.scale = .Some(f.scale)
+            } else if f.kind == .Varchar || f.kind == .Char {
+                t.maximum_length = .Some(f.max_length)
+            }
+            types.push(move t)
+        }
+        fi2 += 1u64
+    }
+
+    // Aggregate file-level column statistics across all written stripes
+    let num_cols: u64 = w.fields.len() + 1u64
+    let file_stats: Vec<ColumnStatistics> = Vec.with_capacity(num_cols)
+    let ci: u64 = 0u64
+    while ci < num_cols {
+        file_stats.push(merge_col_stats(w.stripe_stats.view_of(), ci, w.total_rows))
+        ci += 1u64
+    }
+
+    // Serialize & frame Metadata
+    let meta: OrcMetadata = OrcMetadata { stripe_stats: move w.stripe_stats }
+    let meta_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_metadata(meta, mut meta_raw)
+    let meta_framed: Vec<u8> = compress_orc_stream(
+        meta_raw.view_of(),
+        w.config.compression,
+        w.config.compression_block_size,
+    )?
+
+    // Serialize & frame Footer
+    let footer: Footer = Footer {
+        header_length: 3u64,
+        content_length,
+        stripes: move w.stripes,
+        types: move types,
+        metadata: move w.user_metadata,
+        number_of_rows: w.total_rows,
+        statistics: move file_stats,
+        row_index_stride: .Some(w.config.row_index_stride),
+        writer: .Some(6u32),
+        calendar: .ProlepticGregorian,
+        software_version: .Some("orc_columnar-0.1.0"),
+    }
+    let footer_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_footer(footer, mut footer_raw)
+    let footer_framed: Vec<u8> = compress_orc_stream(
+        footer_raw.view_of(),
+        w.config.compression,
+        w.config.compression_block_size,
+    )?
+
+    // Serialize uncompressed PostScript + trailing 1-byte psLen
+    let ps: PostScriptView = PostScriptView {
+        footer_length: footer_framed.len(),
+        has_footer_length: true,
+        compression: w.config.compression,
+        compression_block_size: w.config.compression_block_size,
+        has_compression_block_size: w.config.compression != .None,
+        version_major: 0u32,
+        version_minor: 12u32,
+        version_len: 2u8,
+        metadata_length: meta_framed.len(),
+        has_metadata_length: true,
+        writer_version: 6u32,
+        has_writer_version: true,
+        stripe_statistics_length: 0u64,
+        has_magic_orc: true,
+    }
+    let ps_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_postscript(ps, mut ps_raw)?
+    let ps_len_u8: u8 = ps_raw.len().to_u8()
+
+    w.buf.push_bytes(meta_framed.view_of())
+    w.buf.push_bytes(footer_framed.view_of())
+    w.buf.push_bytes(ps_raw.view_of())
+    w.buf.push_byte(ps_len_u8)
+
+    std.bytes.Bytes.into_vec(move w.buf)
+}

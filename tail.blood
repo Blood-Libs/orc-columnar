@@ -1,0 +1,482 @@
+/// Apache ORC v0/v1 File Tail parsing — both zero-allocation (`OrcFileView`, `StripeView`,
+/// `StripeInfoIter`, `ColumnStreams`) for `@budget(max_heap_allocs: 0)` scanning of
+/// uncompressed (`CompressionKind::None`) files, and owned (`OrcFileTail`) supporting all
+/// compression codecs (`NONE`, `ZLIB`, `SNAPPY`, `LZ4`) with strict `OrcLimits` validation.
+namespace orc_columnar
+
+// ---------------------------------------------------------------------------
+// 1. Zero-Allocation File Tail & Stripe Views (CompressionKind::None Fast Path)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over an in-memory Apache ORC file (`CompressionKind::None`).
+@derive(Copy, Eq)
+pub struct OrcFileView {
+    pub data: [u8]
+    pub postscript: PostScriptView
+    pub postscript_len: u8
+    pub footer_slice: [u8]
+    pub metadata_slice: [u8]
+    pub header_length: u64
+    pub content_length: u64
+    pub number_of_rows: u64
+    pub num_stripes: u64
+    pub num_types: u64
+    pub row_index_stride: u32
+    pub writer: u32
+    pub limits: OrcLimits
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over `Footer.stripes` directly from protobuf wire bytes.
+@derive(Copy, Eq)
+pub struct StripeInfoIter {
+    pub reader: ProtoReader
+    pub file_len: u64
+    pub max_rows: u64
+}
+
+/// Zero-allocation `@derive(Copy)` descriptor for a single stripe in an uncompressed ORC file.
+@derive(Copy, Eq)
+pub struct StripeView {
+    pub data: [u8]
+    pub info: StripeInfo
+    pub footer_slice: [u8]
+}
+
+/// All standard ORC data streams & encoding for one column ID, collected in a single zero-alloc pass.
+@derive(Copy, Eq)
+pub struct ColumnStreams {
+    pub column_id: u32
+    pub encoding: ColumnEncoding
+    pub has_encoding: bool
+    pub present: Option<[u8]>
+    pub data: Option<[u8]>
+    pub length: Option<[u8]>
+    pub dictionary_data: Option<[u8]>
+    pub secondary: Option<[u8]>
+    pub row_index: Option<[u8]>
+    pub bloom_filter: Option<[u8]>
+}
+
+/// Parse an Apache ORC file tail without any heap allocations (requires `CompressionKind::None`).
+/// Validates `"ORC"` header magic, final `postscript_length` byte, `PostScript.magic == "ORC"`,
+/// non-overlapping section offsets, schema bounds, and `OrcLimits`.
+pub fn OrcFileView.parse(data: [u8], limits: OrcLimits) -> OrcFileView from { data } fails { OrcError } {
+    let file_len: u64 = data.len()
+    // Minimum valid ORC file: 3-byte "ORC" header + PostScript + 1-byte ps_len
+    if file_len < 4u64 {
+        fail .Truncated { needed: 4u64, available: file_len }
+    }
+    if !is_orc_magic(data[0u64..3u64]) {
+        fail .InvalidMagic
+    }
+
+    let ps_len_u8: u8 = data[file_len - 1u64]
+    let ps_len: u64 = ps_len_u8.to_u64()
+    if ps_len == 0u64 || ps_len > file_len - 4u64 {
+        fail .InvalidFileTail
+    }
+    let ps_start: u64 = (file_len - 1u64) - ps_len
+    let ps: PostScriptView = decode_postscript_view(data[ps_start..file_len - 1u64])?
+    if !ps.has_magic_orc {
+        fail .InvalidMagic
+    }
+    if !ps.has_footer_length {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+    if !ps.has_metadata_length {
+        fail .MissingRequiredField { field_id: 5u32 }
+    }
+    if ps.compression != .None {
+        fail .UnsupportedCompression { kind: ps.compression.to_u8() }
+    }
+
+    let footer_len: u64 = ps.footer_length
+    let meta_len: u64 = ps.metadata_length
+    if footer_len > limits.max_decompressed_bytes {
+        fail .LimitExceeded { limit: limits.max_decompressed_bytes, actual: footer_len }
+    }
+    if meta_len > limits.max_decompressed_bytes {
+        fail .LimitExceeded { limit: limits.max_decompressed_bytes, actual: meta_len }
+    }
+
+    let tail_meta_and_footer: u64 = checked_add_u64(footer_len, meta_len)?
+    if tail_meta_and_footer > ps_start {
+        fail .InvalidFileTail
+    }
+    let footer_start: u64 = ps_start - footer_len
+    let meta_start: u64 = footer_start - meta_len
+    let footer_slice: [u8] = data[footer_start..ps_start]
+    let metadata_slice: [u8] = data[meta_start..footer_start]
+
+    // Zero-alloc validation pass over Footer protobuf wire bytes
+    let fr: ProtoReader = ProtoReader.new(footer_slice)
+    let header_length: u64 = 0u64
+    let content_length: u64 = 0u64
+    let number_of_rows: u64 = 0u64
+    let num_stripes: u64 = 0u64
+    let num_types: u64 = 0u64
+    let row_index_stride: u32 = 0u32
+    let writer: u32 = 0u32
+
+    loop {
+        let .Some((tag, wire)) = fr.read_tag()? else { break }
+        match tag {
+            1u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                header_length = fr.read_varint_u64()?
+            }
+            2u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                content_length = fr.read_varint_u64()?
+            }
+            3u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                num_stripes += 1u64
+                if num_stripes > limits.max_stripes {
+                    fail .LimitExceeded { limit: limits.max_stripes, actual: num_stripes }
+                }
+                let _ = fr.read_bytes_view()?
+            }
+            4u32 => {
+                if wire != WIRE_LEN { fail .InvalidProtobuf }
+                num_types += 1u64
+                if num_types > limits.max_columns {
+                    fail .LimitExceeded { limit: limits.max_columns, actual: num_types }
+                }
+                let _ = fr.read_bytes_view()?
+            }
+            6u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                number_of_rows = fr.read_varint_u64()?
+            }
+            8u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                row_index_stride = fr.read_varint_u64()?.to_u32()
+            }
+            9u32 => {
+                if wire != WIRE_VARINT { fail .InvalidProtobuf }
+                writer = fr.read_varint_u64()?.to_u32()
+            }
+            _ => fr.skip_field(wire)?,
+        }
+    }
+
+    if num_types == 0u64 {
+        fail .InvalidSchema
+    }
+
+    OrcFileView {
+        data,
+        postscript: ps,
+        postscript_len: ps_len_u8,
+        footer_slice,
+        metadata_slice,
+        header_length,
+        content_length,
+        number_of_rows,
+        num_stripes,
+        num_types,
+        row_index_stride,
+        writer,
+        limits,
+    }
+}
+
+/// Create a zero-allocation iterator over all `StripeInfo` entries in `view`.
+pub fn OrcFileView.stripes(view: OrcFileView) -> StripeInfoIter from { view } {
+    StripeInfoIter {
+        reader: ProtoReader.new(view.footer_slice),
+        file_len: view.data.len(),
+        max_rows: view.limits.max_rows_per_stripe,
+    }
+}
+
+/// Yield the next validated `StripeInfo`, or `.None` when all stripes have been visited.
+pub fn StripeInfoIter.next(mut it: StripeInfoIter) -> Option<StripeInfo> fails { OrcError } {
+    loop {
+        let .Some((tag, wire)) = it.reader.read_tag()? else { return .None }
+        if tag == 3u32 {
+            if wire != WIRE_LEN {
+                fail .InvalidProtobuf
+            }
+            let sb: [u8] = it.reader.read_bytes_view()?
+            let info: StripeInfo = decode_stripe_info(sb)?
+            if info.number_of_rows > it.max_rows {
+                fail .LimitExceeded { limit: it.max_rows, actual: info.number_of_rows }
+            }
+            let total: u64 = info.total_length()?
+            let end: u64 = checked_add_u64(info.offset, total)?
+            if end > it.file_len {
+                fail .InvalidStripeBounds
+            }
+            return .Some(info)
+        }
+        it.reader.skip_field(wire)?
+    }
+}
+
+/// Zero-alloc lookup of `TypeKind` for a given `column_id` inside `OrcFileView.footer_slice`.
+pub fn OrcFileView.column_type_kind(view: OrcFileView, column_id: u32) -> TypeKind fails { OrcError } {
+    let r: ProtoReader = ProtoReader.new(view.footer_slice)
+    let cur: u32 = 0u32
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        if tag == 4u32 {
+            if wire != WIRE_LEN { fail .InvalidProtobuf }
+            let tb: [u8] = r.read_bytes_view()?
+            if cur == column_id {
+                let tr: ProtoReader = ProtoReader.new(tb)
+                loop {
+                    let .Some((tt, tw)) = tr.read_tag()? else { break }
+                    if tt == 1u32 {
+                        if tw != WIRE_VARINT { fail .InvalidProtobuf }
+                        return TypeKind.from_u64(tr.read_varint_u64()?)?
+                    }
+                    tr.skip_field(tw)?
+                }
+                fail .MissingRequiredField { field_id: 1u32 }
+            }
+            cur += 1u32
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    fail .MissingColumn { column_id }
+}
+
+/// Open a `StripeView` for the given `StripeInfo` with **0 heap allocations**.
+pub fn OrcFileView.open_stripe(view: OrcFileView, info: StripeInfo) -> StripeView from { view } fails { OrcError } {
+    let total: u64 = info.total_length()?
+    let end: u64 = checked_add_u64(info.offset, total)?
+    if end > view.data.len() {
+        fail .InvalidStripeBounds
+    }
+    let footer_off: u64 = info.footer_offset()?
+    let footer_end: u64 = checked_add_u64(footer_off, info.footer_length)?
+    let footer_slice: [u8] = view.data[footer_off..footer_end]
+    StripeView { data: view.data, info, footer_slice }
+}
+
+/// Collect all streams and the `ColumnEncoding` for `column_id` in a single zero-alloc pass.
+pub fn StripeView.column_streams(
+    stripe: StripeView,
+    column_id: u32,
+) -> ColumnStreams from { stripe } fails { OrcError } {
+    let cs: ColumnStreams = ColumnStreams {
+        column_id,
+        encoding: ColumnEncoding.direct(),
+        has_encoding: false,
+        present: .None,
+        data: .None,
+        length: .None,
+        dictionary_data: .None,
+        secondary: .None,
+        row_index: .None,
+        bloom_filter: .None,
+    }
+    let r: ProtoReader = ProtoReader.new(stripe.footer_slice)
+    let stream_offset: u64 = stripe.info.offset
+    let body_end: u64 = stripe.info.footer_offset()?
+    let col_idx: u32 = 0u32
+
+    loop {
+        let .Some((tag, wire)) = r.read_tag()? else { break }
+        if tag == 1u32 {
+            if wire != WIRE_LEN { fail .InvalidProtobuf }
+            let sb: [u8] = r.read_bytes_view()?
+            let desc: StreamDesc = decode_stream_desc(sb)?
+            let next_off: u64 = checked_add_u64(stream_offset, desc.length)?
+            if next_off > body_end {
+                fail .InvalidStripeBounds
+            }
+            if desc.column == column_id {
+                let sl: [u8] = stripe.data[stream_offset..next_off]
+                match desc.kind {
+                    .Present => cs.present = .Some(sl),
+                    .Data => cs.data = .Some(sl),
+                    .Length => cs.length = .Some(sl),
+                    .DictionaryData => cs.dictionary_data = .Some(sl),
+                    .Secondary => cs.secondary = .Some(sl),
+                    .RowIndex => cs.row_index = .Some(sl),
+                    .BloomFilter | .BloomFilterUtf8 => cs.bloom_filter = .Some(sl),
+                    _ => {}
+                }
+            }
+            stream_offset = next_off
+        } else if tag == 2u32 {
+            if wire != WIRE_LEN { fail .InvalidProtobuf }
+            let eb: [u8] = r.read_bytes_view()?
+            if col_idx == column_id {
+                cs.encoding = decode_column_encoding(eb)?
+                cs.has_encoding = true
+            }
+            col_idx += 1u32
+        } else {
+            r.skip_field(wire)?
+        }
+    }
+    cs
+}
+
+// ---------------------------------------------------------------------------
+// 2. Owned File Tail & Schema Validator (All Compression Codecs)
+// ---------------------------------------------------------------------------
+
+/// Owned parsed ORC file tail supporting `NONE`, `ZLIB`, `SNAPPY`, and `LZ4`.
+pub struct OrcFileTail {
+    pub postscript: PostScriptView
+    pub postscript_len: u8
+    pub footer: Footer
+    pub metadata: OrcMetadata
+    pub limits: OrcLimits
+}
+
+/// Validate that the schema type graph is well-formed, acyclic, and respects `max_schema_depth`.
+pub fn validate_orc_schema(types: [OrcType], max_depth: u32) fails { OrcError } {
+    if types.len() == 0u64 {
+        fail .InvalidSchema
+    }
+    // Iterative DFS stack using fixed depth limit (avoids recursion overflow on hostile schemas)
+    let visited: Vec<u8> = Vec.filled(types.len(), 0u8)
+    // Stack entries: (node_idx, depth)
+    let stack_node: Vec<u64> = Vec.new()
+    let stack_depth: Vec<u32> = Vec.new()
+    stack_node.push(0u64)
+    stack_depth.push(0u32)
+
+    while !stack_node.is_empty() {
+        let idx: u64 = stack_node.pop() catch { std.NotFound { .. } => break }
+        let depth: u32 = stack_depth.pop() catch { std.NotFound { .. } => break }
+        if idx >= types.len() {
+            fail .InvalidSchema
+        }
+        if depth > max_depth {
+            fail .LimitExceeded { limit: max_depth.to_u64(), actual: depth.to_u64() }
+        }
+        if visited[idx] != 0u8 {
+            fail .InvalidSchema
+        }
+        visited[idx] = 1u8
+
+        let ty: view OrcType = types[idx]
+        match ty.kind {
+            .Struct => {
+                if ty.subtypes.len() != ty.field_names.len() {
+                    fail .InvalidSchema
+                }
+                let c: u64 = 0u64
+                while c < ty.subtypes.len() {
+                    stack_node.push(ty.subtypes[c].to_u64())
+                    stack_depth.push(depth + 1u32)
+                    c += 1u64
+                }
+            }
+            .List => {
+                if ty.subtypes.len() != 1u64 {
+                    fail .InvalidSchema
+                }
+                stack_node.push(ty.subtypes[0u64].to_u64())
+                stack_depth.push(depth + 1u32)
+            }
+            .Map => {
+                if ty.subtypes.len() != 2u64 {
+                    fail .InvalidSchema
+                }
+                stack_node.push(ty.subtypes[0u64].to_u64())
+                stack_depth.push(depth + 1u32)
+                stack_node.push(ty.subtypes[1u64].to_u64())
+                stack_depth.push(depth + 1u32)
+            }
+            .Union => {
+                if ty.subtypes.len() == 0u64 || ty.subtypes.len() > 256u64 {
+                    fail .InvalidSchema
+                }
+                let c: u64 = 0u64
+                while c < ty.subtypes.len() {
+                    stack_node.push(ty.subtypes[c].to_u64())
+                    stack_depth.push(depth + 1u32)
+                    c += 1u64
+                }
+            }
+            _ => {
+                if ty.subtypes.len() != 0u64 {
+                    fail .InvalidSchema
+                }
+            }
+        }
+    }
+}
+
+/// Parse an Apache ORC file tail (`PostScript` + compressed/raw `Footer` + `Metadata`).
+pub fn parse_orc_file_tail(data: [u8], limits: OrcLimits) -> OrcFileTail fails { OrcError } {
+    let file_len: u64 = data.len()
+    if file_len < 4u64 {
+        fail .Truncated { needed: 4u64, available: file_len }
+    }
+    if !is_orc_magic(data[0u64..3u64]) {
+        fail .InvalidMagic
+    }
+
+    let ps_len_u8: u8 = data[file_len - 1u64]
+    let ps_len: u64 = ps_len_u8.to_u64()
+    if ps_len == 0u64 || ps_len > file_len - 4u64 {
+        fail .InvalidFileTail
+    }
+    let ps_start: u64 = (file_len - 1u64) - ps_len
+    let ps: PostScriptView = decode_postscript_view(data[ps_start..file_len - 1u64])?
+    if !ps.has_magic_orc {
+        fail .InvalidMagic
+    }
+    if !ps.has_footer_length {
+        fail .MissingRequiredField { field_id: 1u32 }
+    }
+    if !ps.has_metadata_length {
+        fail .MissingRequiredField { field_id: 5u32 }
+    }
+
+    let tail_total: u64 = checked_add_u64(ps.footer_length, ps.metadata_length)?
+    if tail_total > ps_start {
+        fail .InvalidFileTail
+    }
+    let footer_start: u64 = ps_start - ps.footer_length
+    let meta_start: u64 = footer_start - ps.metadata_length
+
+    let footer_raw: Vec<u8> = decompress_orc_stream(
+        data[footer_start..ps_start],
+        ps.compression,
+        limits.max_decompressed_bytes,
+    )?
+    let footer: Footer = decode_footer(footer_raw.view_of(), limits)?
+    validate_orc_schema(footer.types.view_of(), limits.max_schema_depth)?
+
+    // Validate all stripe byte ranges fit within file
+    let si: u64 = 0u64
+    while si < footer.stripes.len() {
+        let s: StripeInfo = footer.stripes[si]
+        let stot: u64 = s.total_length()?
+        let send: u64 = checked_add_u64(s.offset, stot)?
+        if send > file_len {
+            fail .InvalidStripeBounds
+        }
+        si += 1u64
+    }
+
+    let meta_raw: Vec<u8> = if ps.metadata_length == 0u64 {
+        Vec.new()
+    } else {
+        decompress_orc_stream(
+            data[meta_start..footer_start],
+            ps.compression,
+            limits.max_decompressed_bytes,
+        )?
+    }
+    let metadata: OrcMetadata = decode_metadata(meta_raw.view_of(), limits)?
+
+    OrcFileTail {
+        postscript: ps,
+        postscript_len: ps_len_u8,
+        footer: move footer,
+        metadata: move metadata,
+        limits,
+    }
+}

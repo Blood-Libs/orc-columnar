@@ -1,0 +1,17 @@
+/// Pure Blood zero-allocation binary codec for the Apache ORC v0/v1 columnar
+/// file format: complete Protobuf wire reader/writer (`PostScript`, `Footer`,
+/// `Metadata`, `StripeFooter`, `ColumnStatistics`, `RowIndex`, `BloomFilter`),
+/// all 19 ORC data types (`BOOLEAN`..`TIMESTAMP_INSTANT`, `STRUCT`/`LIST`/`MAP`/`UNION`),
+/// ORC block compression framing (`NONE`, pure-Blood RFC 1951 `ZLIB` raw deflate,
+/// pure-Blood `SNAPPY` block, pure-Blood `LZ4` block), Byte/Boolean/Integer RLE v1 & v2
+/// (all 4 sub-encodings: `SHORT_REPEAT`, `DIRECT`, `PATCHED_BASE`, `DELTA`),
+/// zero-allocation `OrcFileView` / `StripeView` / `decode_*_into` streaming decoders,
+/// anti-zip-bomb `OrcLimits`, and canonical ORC v1 `OrcWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "orc_columnar"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

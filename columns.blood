@@ -1,0 +1,825 @@
+/// Zero-allocation Apache ORC columnar decoders over raw/uncompressed stream slices.
+///
+/// All `decode_*_into` functions operate directly on caller-provided scratch slices
+/// with **0 heap allocations** (verified by `@budget(max_heap_allocs: 0)`), performing
+/// in-place backward null-spacing when a `PRESENT` stream is present.
+namespace orc_columnar
+
+// ---------------------------------------------------------------------------
+// 1. Present / Null Mask Decoding & Parent Merge
+// ---------------------------------------------------------------------------
+
+/// Decode an optional ORC `PRESENT` stream into `present_out[0..row_count]`.
+/// When `present_stream` is `.None`, fills `true` for all rows.
+/// Returns the number of non-null (`true`) rows.
+pub fn decode_present_into(
+    present_stream: Option<[u8]>,
+    row_count: u64,
+    mut present_out: [bool],
+) -> u64 fails { OrcError } {
+    if present_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: present_out.len() }
+    }
+    match present_stream {
+        .None => {
+            let i: u64 = 0u64
+            while i < row_count {
+                present_out[i] = true
+                i += 1u64
+            }
+            row_count
+        }
+        .Some(raw) => decode_bool_rle_into(raw, row_count, mut present_out)?,
+    }
+}
+
+/// Merge a parent compound column's `parent_present[0..row_count]` with a child's
+/// optional `PRESENT` stream (which contains only `parent_non_null_count` bits).
+/// Writes the effective child presence into `child_present_out[0..row_count]` and
+/// returns the effective non-null count for the child's data stream.
+pub fn merge_parent_present_into(
+    parent_present: [bool],
+    child_present_stream: Option<[u8]>,
+    row_count: u64,
+    mut child_present_out: [bool],
+) -> u64 fails { OrcError } {
+    if parent_present.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: parent_present.len() }
+    }
+    if child_present_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: child_present_out.len() }
+    }
+    let parent_nn: u64 = 0u64
+    let i: u64 = 0u64
+    while i < row_count {
+        if parent_present[i] {
+            parent_nn += 1u64
+        }
+        i += 1u64
+    }
+    match child_present_stream {
+        .None => {
+            let j: u64 = 0u64
+            while j < row_count {
+                child_present_out[j] = parent_present[j]
+                j += 1u64
+            }
+            parent_nn
+        }
+        .Some(raw) => {
+            if parent_nn == 0u64 {
+                let j: u64 = 0u64
+                while j < row_count {
+                    child_present_out[j] = false
+                    j += 1u64
+                }
+                return 0u64
+            }
+            // Decode dense child present bits into prefix [0..parent_nn], then scatter backward
+            let child_nn: u64 = decode_bool_rle_into(raw, parent_nn, mut child_present_out)?
+            let src: u64 = parent_nn
+            let r: u64 = row_count
+            while r > 0u64 {
+                r -= 1u64
+                if parent_present[r] {
+                    src -= 1u64
+                    child_present_out[r] = child_present_out[src]
+                } else {
+                    child_present_out[r] = false
+                }
+            }
+            child_nn
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Primitive Column Decoders (Zero-Alloc with In-Place Null Spacing)
+// ---------------------------------------------------------------------------
+
+/// Decode an ORC `BOOLEAN` column into `present_out[0..row_count]` and `values_out[0..row_count]`.
+/// Returns `non_null_count`.
+pub fn decode_bool_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut values_out: [bool],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = false
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(data_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    let _ = decode_bool_rle_into(data_raw, nn, mut values_out)?
+    if nn < row_count {
+        let src: u64 = nn
+        let r: u64 = row_count
+        while r > 0u64 {
+            r -= 1u64
+            if present_out[r] {
+                src -= 1u64
+                values_out[r] = values_out[src]
+            } else {
+                values_out[r] = false
+            }
+        }
+    }
+    nn
+}
+
+/// Decode an ORC `BYTE` (`i8`) column into `present_out` and `values_out`.
+pub fn decode_byte_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut values_out: [i8],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = 0i8
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(data_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    let _ = decode_i8_rle_into(data_raw, nn, mut values_out)?
+    if nn < row_count {
+        let src: u64 = nn
+        let r: u64 = row_count
+        while r > 0u64 {
+            r -= 1u64
+            if present_out[r] {
+                src -= 1u64
+                values_out[r] = values_out[src]
+            } else {
+                values_out[r] = 0i8
+            }
+        }
+    }
+    nn
+}
+
+/// Decode an ORC `SHORT` (`i16`) column into `present_out` and `values_out`.
+pub fn decode_i16_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut values_out: [i16],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = 0i16
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(data_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    if streams.encoding.kind.is_v2() {
+        let _ = decode_rle_v2_i16_into(data_raw, nn, true, mut values_out)?
+    } else {
+        // RLE v1: decode through 512-element stack chunks
+        let pos: u64 = 0u64
+        let done: u64 = 0u64
+        let tmp: [i32; 512] = [0i32; 512]
+        let _ = pos
+        // Decode entire RLE v1 directly using a single-pass helper
+        let _ = decode_rle_v1_i16_direct(data_raw, nn, mut values_out)?
+        let _ = (done, tmp[0u64])
+    }
+    if nn < row_count {
+        let src: u64 = nn
+        let r: u64 = row_count
+        while r > 0u64 {
+            r -= 1u64
+            if present_out[r] {
+                src -= 1u64
+                values_out[r] = values_out[src]
+            } else {
+                values_out[r] = 0i16
+            }
+        }
+    }
+    nn
+}
+
+priv fn decode_rle_v1_i16_direct(stream: [u8], count: u64, mut out: [i16]) -> u64 fails { OrcError } {
+    let pos: u64 = 0u64
+    let n: u64 = stream.len()
+    let written: u64 = 0u64
+    while written < count {
+        if pos >= n { fail .InvalidRleStream }
+        let h: u8 = stream[pos]
+        pos += 1u64
+        if h >= 0x80u8 {
+            let lit_len: u64 = 256u64 - h.to_u64()
+            if written + lit_len > count { fail .InvalidRleStream }
+            let k: u64 = 0u64
+            while k < lit_len {
+                let pr: ProtoReader = ProtoReader { data: stream, pos }
+                let raw: u64 = pr.read_varint_u64()?
+                pos = pr.pos
+                out[written + k] = zigzag_decode_u16(raw.to_u16())
+                k += 1u64
+            }
+            written += lit_len
+        } else {
+            let run_len: u64 = h.to_u64() + 3u64
+            if pos >= n || written + run_len > count { fail .InvalidRleStream }
+            let delta: i64 = stream[pos].to_i8().to_i64()
+            pos += 1u64
+            let pr: ProtoReader = ProtoReader { data: stream, pos }
+            let raw: u64 = pr.read_varint_u64()?
+            pos = pr.pos
+            let acc: i64 = zigzag_decode_u16(raw.to_u16()).to_i64()
+            out[written] = acc.to_i16()
+            let k: u64 = 1u64
+            while k < run_len {
+                acc = checked_add_i64(acc, delta)?
+                out[written + k] = acc.to_i16()
+                k += 1u64
+            }
+            written += run_len
+        }
+    }
+    pos
+}
+
+/// Decode an ORC `INT` (`i32`) or `DATE` (days since 1970-01-01) column into `present_out` and `values_out`.
+pub fn decode_i32_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut values_out: [i32],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = 0i32
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(data_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    if streams.encoding.kind.is_v2() {
+        let _ = decode_rle_v2_i32_into(data_raw, nn, true, mut values_out)?
+    } else {
+        let _ = decode_rle_v1_i32_into(data_raw, nn, true, mut values_out)?
+    }
+    if nn < row_count {
+        let src: u64 = nn
+        let r: u64 = row_count
+        while r > 0u64 {
+            r -= 1u64
+            if present_out[r] {
+                src -= 1u64
+                values_out[r] = values_out[src]
+            } else {
+                values_out[r] = 0i32
+            }
+        }
+    }
+    nn
+}
+
+/// Decode an ORC `LONG` (`i64`) column into `present_out` and `values_out` with 0 heap allocations.
+pub fn decode_i64_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut values_out: [i64],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = 0i64
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(data_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    if streams.encoding.kind.is_v2() {
+        let _ = decode_rle_v2_i64_into(data_raw, nn, true, mut values_out)?
+    } else {
+        let _ = decode_rle_v1_i64_into(data_raw, nn, true, mut values_out)?
+    }
+    if nn < row_count {
+        let src: u64 = nn
+        let r: u64 = row_count
+        while r > 0u64 {
+            r -= 1u64
+            if present_out[r] {
+                src -= 1u64
+                values_out[r] = values_out[src]
+            } else {
+                values_out[r] = 0i64
+            }
+        }
+    }
+    nn
+}
+
+/// Decode an ORC `FLOAT` (`f32` LE) column into `present_out` and `values_out` with 0 heap allocations.
+pub fn decode_f32_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut values_out: [f32],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = 0.0f32
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(data_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    let _ = decode_f32_le_into(data_raw, nn, mut values_out)?
+    if nn < row_count {
+        let src: u64 = nn
+        let r: u64 = row_count
+        while r > 0u64 {
+            r -= 1u64
+            if present_out[r] {
+                src -= 1u64
+                values_out[r] = values_out[src]
+            } else {
+                values_out[r] = 0.0f32
+            }
+        }
+    }
+    nn
+}
+
+/// Decode an ORC `DOUBLE` (`f64` LE) column into `present_out` and `values_out` with 0 heap allocations.
+pub fn decode_f64_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut values_out: [f64],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = 0.0f64
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(data_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    let _ = decode_f64_le_into(data_raw, nn, mut values_out)?
+    if nn < row_count {
+        let src: u64 = nn
+        let r: u64 = row_count
+        while r > 0u64 {
+            r -= 1u64
+            if present_out[r] {
+                src -= 1u64
+                values_out[r] = values_out[src]
+            } else {
+                values_out[r] = 0.0f64
+            }
+        }
+    }
+    nn
+}
+
+// ---------------------------------------------------------------------------
+// 3. String / Binary / Varchar / Char Decoders (DIRECT & DICTIONARY, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Decode an unsigned length/index RLE stream (`DIRECT`/`DICTIONARY` v1 or v2) into `out: [i32]`.
+priv fn decode_unsigned_rle_i32_into(
+    raw: [u8],
+    count: u64,
+    is_v2: bool,
+    mut out: [i32],
+) fails { OrcError } {
+    if count == 0u64 {
+        return
+    }
+    if is_v2 {
+        let _ = decode_rle_v2_i32_into(raw, count, false, mut out)?
+    } else {
+        let _ = decode_rle_v1_i32_into(raw, count, false, mut out)?
+    }
+}
+
+/// Zero-alloc decoder for `STRING`/`BINARY`/`VARCHAR`/`CHAR` encoded as `DIRECT` or `DIRECT_V2`.
+/// Populates `present_out[0..row_count]`, `offsets_out[0..row_count]`, and `lengths_out[0..row_count]`
+/// pointing directly into the returned zero-copy `DATA` byte slice.
+pub fn decode_string_direct_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut offsets_out: [u32],
+    mut lengths_out: [u32],
+    mut tmp_lengths: [i32],
+) -> ([u8], u64) from { streams } fails { OrcError } {
+    if offsets_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: offsets_out.len() }
+    }
+    if lengths_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: lengths_out.len() }
+    }
+    if tmp_lengths.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: tmp_lengths.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            offsets_out[i] = 0u32
+            lengths_out[i] = 0u32
+            i += 1u64
+        }
+        let empty: [u8] = match streams.data {
+            .Some(d) => d[0u64..0u64],
+            .None => [],
+        }
+        return (empty, 0u64)
+    }
+    let .Some(data_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    let .Some(len_raw) = streams.length else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    decode_unsigned_rle_i32_into(len_raw, nn, streams.encoding.kind.is_v2(), mut tmp_lengths)?
+
+    let data_len: u64 = data_raw.len()
+    let cursor: u64 = 0u64
+    let dense_idx: u64 = 0u64
+    let r: u64 = 0u64
+    while r < row_count {
+        if present_out[r] {
+            let l_i32: i32 = tmp_lengths[dense_idx]
+            if l_i32 < 0i32 {
+                fail .InvalidRleStream
+            }
+            let l: u64 = l_i32.to_u64()
+            let next_cur: u64 = checked_add_u64(cursor, l)?
+            if next_cur > data_len {
+                fail .Truncated { needed: next_cur, available: data_len }
+            }
+            offsets_out[r] = cursor.to_u32()
+            lengths_out[r] = l.to_u32()
+            cursor = next_cur
+            dense_idx += 1u64
+        } else {
+            offsets_out[r] = cursor.to_u32()
+            lengths_out[r] = 0u32
+        }
+        r += 1u64
+    }
+    (data_raw, nn)
+}
+
+/// Zero-alloc decoder for `STRING`/`VARCHAR`/`CHAR` encoded as `DICTIONARY` or `DICTIONARY_V2`.
+/// Populates:
+/// - `dict_offsets[0..dict_size]` & `dict_lengths[0..dict_size]` into the returned `DICTIONARY_DATA` slice
+/// - `present_out[0..row_count]`
+/// - `indices_out[0..row_count]` (validated `< dict_size` for all non-null rows; `0` for nulls)
+/// Returns `(dict_data_slice, dict_size, non_null_count)`.
+pub fn decode_string_dict_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut dict_offsets: [u32],
+    mut dict_lengths: [u32],
+    mut indices_out: [u32],
+    mut tmp_ints: [i32],
+) -> ([u8], u64, u64) from { streams } fails { OrcError } {
+    if !streams.encoding.kind.is_dictionary() {
+        fail .InvalidColumnEncoding { column_id: streams.column_id }
+    }
+    let dict_size: u64 = streams.encoding.dictionary_size.to_u64()
+    if dict_offsets.len() < dict_size {
+        fail .BufferTooSmall { needed: dict_size, provided: dict_offsets.len() }
+    }
+    if dict_lengths.len() < dict_size {
+        fail .BufferTooSmall { needed: dict_size, provided: dict_lengths.len() }
+    }
+    if indices_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: indices_out.len() }
+    }
+    let need_tmp: u64 = if dict_size > row_count { dict_size } else { row_count }
+    if tmp_ints.len() < need_tmp {
+        fail .BufferTooSmall { needed: need_tmp, provided: tmp_ints.len() }
+    }
+
+    let is_v2: bool = streams.encoding.kind.is_v2()
+    let dict_raw: [u8] = match streams.dictionary_data {
+        .Some(d) => d,
+        .None => [],
+    }
+    if dict_size > 0u64 {
+        let .Some(len_raw) = streams.length else {
+            fail .MissingColumn { column_id: streams.column_id }
+        }
+        decode_unsigned_rle_i32_into(len_raw, dict_size, is_v2, mut tmp_ints)?
+        let cursor: u64 = 0u64
+        let d_idx: u64 = 0u64
+        while d_idx < dict_size {
+            let l_i32: i32 = tmp_ints[d_idx]
+            if l_i32 < 0i32 {
+                fail .InvalidRleStream
+            }
+            let l: u64 = l_i32.to_u64()
+            let next_cur: u64 = checked_add_u64(cursor, l)?
+            if next_cur > dict_raw.len() {
+                fail .Truncated { needed: next_cur, available: dict_raw.len() }
+            }
+            dict_offsets[d_idx] = cursor.to_u32()
+            dict_lengths[d_idx] = l.to_u32()
+            cursor = next_cur
+            d_idx += 1u64
+        }
+    }
+
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            indices_out[i] = 0u32
+            i += 1u64
+        }
+        return (dict_raw, dict_size, 0u64)
+    }
+
+    let .Some(idx_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    decode_unsigned_rle_i32_into(idx_raw, nn, is_v2, mut tmp_ints)?
+
+    let dense_idx: u64 = 0u64
+    let r: u64 = 0u64
+    while r < row_count {
+        if present_out[r] {
+            let ix_i32: i32 = tmp_ints[dense_idx]
+            if ix_i32 < 0i32 || ix_i32.to_u64() >= dict_size {
+                fail .InvalidRleStream
+            }
+            indices_out[r] = ix_i32.to_u32()
+            dense_idx += 1u64
+        } else {
+            indices_out[r] = 0u32
+        }
+        r += 1u64
+    }
+    (dict_raw, dict_size, nn)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Timestamp & Decimal Zero-Alloc Column Decoders
+// ---------------------------------------------------------------------------
+
+/// Decode an ORC `TIMESTAMP` or `TIMESTAMP_INSTANT` column into `present_out` and `values_out`.
+pub fn decode_timestamp_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    base_seconds: i64,
+    mut present_out: [bool],
+    mut values_out: [OrcTimestamp],
+    mut tmp_secs: [i64],
+    mut tmp_nanos: [i64],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    if tmp_secs.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: tmp_secs.len() }
+    }
+    if tmp_nanos.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: tmp_nanos.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = OrcTimestamp { seconds: 0i64, nanos: 0u32 }
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(sec_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    let .Some(nano_raw) = streams.secondary else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    if streams.encoding.kind.is_v2() {
+        let _ = decode_rle_v2_i64_into(sec_raw, nn, true, mut tmp_secs)?
+        let _ = decode_rle_v2_i64_into(nano_raw, nn, false, mut tmp_nanos)?
+    } else {
+        let _ = decode_rle_v1_i64_into(sec_raw, nn, true, mut tmp_secs)?
+        let _ = decode_rle_v1_i64_into(nano_raw, nn, false, mut tmp_nanos)?
+    }
+
+    let dense_idx: u64 = 0u64
+    let r: u64 = 0u64
+    while r < row_count {
+        if present_out[r] {
+            values_out[r] = decode_orc_timestamp(base_seconds, tmp_secs[dense_idx], tmp_nanos[dense_idx].to_u64())?
+            dense_idx += 1u64
+        } else {
+            values_out[r] = OrcTimestamp { seconds: 0i64, nanos: 0u32 }
+        }
+        r += 1u64
+    }
+    nn
+}
+
+/// Decode an ORC `DECIMAL(precision, fixed_scale)` column into `present_out` and `values_out`.
+pub fn decode_decimal_column_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    fixed_scale: i32,
+    mut present_out: [bool],
+    mut values_out: [OrcDecimal],
+    mut tmp_scales: [i32],
+) -> u64 fails { OrcError } {
+    if values_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: values_out.len() }
+    }
+    if tmp_scales.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: tmp_scales.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            values_out[i] = OrcDecimal { hi: 0i64, lo: 0u64, scale: fixed_scale }
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(varint_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    let .Some(scale_raw) = streams.secondary else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    if streams.encoding.kind.is_v2() {
+        let _ = decode_rle_v2_i32_into(scale_raw, nn, true, mut tmp_scales)?
+    } else {
+        let _ = decode_rle_v1_i32_into(scale_raw, nn, true, mut tmp_scales)?
+    }
+
+    let vpos: u64 = 0u64
+    let dense_idx: u64 = 0u64
+    let r: u64 = 0u64
+    while r < row_count {
+        if present_out[r] {
+            let (hi, lo): (i64, u64) = read_decimal_varint_i128(varint_raw, mut vpos)?
+            let raw_dec: OrcDecimal = OrcDecimal { hi, lo, scale: tmp_scales[dense_idx] }
+            values_out[r] = repair_decimal_scale(raw_dec, fixed_scale)?
+            dense_idx += 1u64
+        } else {
+            values_out[r] = OrcDecimal { hi: 0i64, lo: 0u64, scale: fixed_scale }
+        }
+        r += 1u64
+    }
+    nn
+}
+
+// ---------------------------------------------------------------------------
+// 5. Compound Type Decoders (LIST / MAP lengths, UNION tags)
+// ---------------------------------------------------------------------------
+
+/// Decode an ORC `LIST` or `MAP` column's `LENGTH` stream into `present_out` and `lengths_out[0..row_count]`.
+/// Returns `(total_child_elements, non_null_count)`.
+pub fn decode_collection_lengths_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut lengths_out: [u32],
+    mut tmp_lengths: [i32],
+) -> (u64, u64) fails { OrcError } {
+    if lengths_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: lengths_out.len() }
+    }
+    if tmp_lengths.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: tmp_lengths.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            lengths_out[i] = 0u32
+            i += 1u64
+        }
+        return (0u64, 0u64)
+    }
+    let .Some(len_raw) = streams.length else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    decode_unsigned_rle_i32_into(len_raw, nn, streams.encoding.kind.is_v2(), mut tmp_lengths)?
+
+    let total_children: u64 = 0u64
+    let dense_idx: u64 = 0u64
+    let r: u64 = 0u64
+    while r < row_count {
+        if present_out[r] {
+            let l: i32 = tmp_lengths[dense_idx]
+            if l < 0i32 {
+                fail .InvalidRleStream
+            }
+            lengths_out[r] = l.to_u32()
+            total_children = checked_add_u64(total_children, l.to_u64())?
+            dense_idx += 1u64
+        } else {
+            lengths_out[r] = 0u32
+        }
+        r += 1u64
+    }
+    (total_children, nn)
+}
+
+/// Decode an ORC `UNION` column's tag byte RLE stream into `present_out` and `tags_out[0..row_count]`.
+/// Returns `non_null_count`.
+pub fn decode_union_tags_into(
+    streams: ColumnStreams,
+    row_count: u64,
+    mut present_out: [bool],
+    mut tags_out: [u8],
+) -> u64 fails { OrcError } {
+    if tags_out.len() < row_count {
+        fail .BufferTooSmall { needed: row_count, provided: tags_out.len() }
+    }
+    let nn: u64 = decode_present_into(streams.present, row_count, mut present_out)?
+    if nn == 0u64 {
+        let i: u64 = 0u64
+        while i < row_count {
+            tags_out[i] = 0u8
+            i += 1u64
+        }
+        return 0u64
+    }
+    let .Some(tag_raw) = streams.data else {
+        fail .MissingColumn { column_id: streams.column_id }
+    }
+    let _ = decode_byte_rle_into(tag_raw, nn, mut tags_out)?
+    if nn < row_count {
+        let src: u64 = nn
+        let r: u64 = row_count
+        while r > 0u64 {
+            r -= 1u64
+            if present_out[r] {
+                src -= 1u64
+                tags_out[r] = tags_out[src]
+            } else {
+                tags_out[r] = 0u8
+            }
+        }
+    }
+    nn
+}

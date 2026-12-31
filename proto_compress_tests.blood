@@ -1,0 +1,383 @@
+/// Unit tests for Protobuf wire codecs (`proto.blood`), ORC metadata structures,
+/// and ORC block compression framing (`NONE`, RFC 1951 raw `ZLIB`/DEFLATE including
+/// stored, fixed, and dynamic Huffman blocks, `SNAPPY`, and `LZ4`), plus anti-zip-bomb limits.
+namespace orc_columnar
+
+test "proto_varint_and_zigzag_edge_cases" {
+    let vals: [i64; 10] = [
+        0i64, -1i64, 1i64, -2i64, 2i64, -1000i64, 1000i64,
+        std.i64.MAX, std.i64.MIN, -9_223_372_036_854_775_807i64,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let v: i64 = vals[i]
+        assert zigzag_decode_u64(zigzag_encode_i64(v)) == v
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        proto_write_sint64(mut b, 1u32, v)
+        let r: ProtoReader = ProtoReader.new(b.view_of())
+        let .Some((tag, wire)) = r.read_tag()? else { assert false; return }
+        assert tag == 1u32 && wire == WIRE_VARINT
+        let got: i64 = zigzag_decode_u64(r.read_varint_u64()?)
+        assert got == v
+        assert r.is_eof()
+        i += 1u64
+    }
+    assert zigzag_decode_u32(zigzag_encode_i32(std.i32.MIN)) == std.i32.MIN
+    assert zigzag_decode_u32(zigzag_encode_i32(std.i32.MAX)) == std.i32.MAX
+    assert zigzag_decode_u16(zigzag_encode_i16(std.i16.MIN)) == std.i16.MIN
+    assert zigzag_decode_u16(zigzag_encode_i16(std.i16.MAX)) == std.i16.MAX
+}
+
+test "proto_postscript_roundtrip_and_magic_8000" {
+    let ps: PostScriptView = PostScriptView {
+        footer_length: 1234u64,
+        has_footer_length: true,
+        compression: .Zlib,
+        compression_block_size: 262_144u64,
+        has_compression_block_size: true,
+        version_major: 0u32,
+        version_minor: 12u32,
+        version_len: 2u8,
+        metadata_length: 567u64,
+        has_metadata_length: true,
+        writer_version: 6u32,
+        has_writer_version: true,
+        stripe_statistics_length: 0u64,
+        has_magic_orc: true,
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_postscript(ps, mut b)?
+    assert b.len() < 255u64
+    let dec: PostScriptView = decode_postscript_view(b.view_of())?
+    assert dec.footer_length == 1234u64
+    assert dec.compression == .Zlib
+    assert dec.compression_block_size == 262_144u64
+    assert dec.version_major == 0u32 && dec.version_minor == 12u32 && dec.version_len == 2u8
+    assert dec.metadata_length == 567u64
+    assert dec.writer_version == 6u32
+    assert dec.has_magic_orc
+}
+
+test "proto_all_19_orc_types_and_statistics_roundtrip" {
+    // Verify all 19 TypeKind enum codes 0..=18 round-trip cleanly
+    let k: u64 = 0u64
+    while k <= 18u64 {
+        let tk: TypeKind = TypeKind.from_u64(k)?
+        assert tk.to_u8().to_u64() == k
+        let ot: OrcType = OrcType.primitive(tk)
+        let tb: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_orc_type(ot, mut tb)
+        let dec_t: OrcType = decode_orc_type(tb.view_of())?
+        assert dec_t.kind == tk
+        k += 1u64
+    }
+
+    // Verify ColumnStatistics round-trip with int, double, string, date, binary, timestamp, collection
+    let cs: ColumnStatistics = ColumnStatistics.empty(42u64, true)
+    cs.int_statistics = .Some(IntegerStatistics { minimum: .Some(-99i64), maximum: .Some(500i64), sum: .Some(1234i64) })
+    cs.double_statistics = .Some(DoubleStatistics { minimum: .Some(-1.5f64), maximum: .Some(99.25f64), sum: .Some(400.0f64) })
+    cs.string_statistics = .Some(StringStatistics {
+        minimum: .Some("alpha"),
+        maximum: .Some("omega"),
+        sum: .Some(312i64),
+        lower_bound: .None,
+        upper_bound: .None,
+    })
+    cs.date_statistics = .Some(DateStatistics { minimum: .Some(-365i32), maximum: .Some(20_000i32) })
+    cs.binary_statistics = .Some(BinaryStatistics { sum: .Some(2048i64) })
+    cs.timestamp_statistics = .Some(TimestampStatistics {
+        minimum: .Some(1000i64),
+        maximum: .Some(2000i64),
+        minimum_utc: .Some(1000i64),
+        maximum_utc: .Some(2000i64),
+        minimum_nanos: .Some(123i32),
+        maximum_nanos: .Some(456i32),
+    })
+    cs.collection_statistics = .Some(CollectionStatistics {
+        min_children: .Some(0u64),
+        max_children: .Some(8u64),
+        total_children: .Some(100u64),
+    })
+    cs.bytes_on_disk = .Some(4096u64)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_column_statistics(cs, mut buf)
+    let dec: ColumnStatistics = decode_column_statistics(buf.view_of())?
+    assert dec.number_of_values == 42u64 && dec.has_null
+    assert dec.bytes_on_disk == .Some(4096u64)
+    let .Some(ist) = dec.int_statistics else { assert false; return }
+    assert ist.minimum == .Some(-99i64) && ist.maximum == .Some(500i64) && ist.sum == .Some(1234i64)
+    let .Some(dst) = dec.double_statistics else { assert false; return }
+    assert dst.minimum == .Some(-1.5f64) && dst.maximum == .Some(99.25f64)
+    let .Some(sst) = dec.string_statistics else { assert false; return }
+    assert sst.minimum == .Some("alpha") && sst.maximum == .Some("omega") && sst.sum == .Some(312i64)
+    let .Some(dt) = dec.date_statistics else { assert false; return }
+    assert dt.minimum == .Some(-365i32) && dt.maximum == .Some(20_000i32)
+    let .Some(ts) = dec.timestamp_statistics else { assert false; return }
+    assert ts.minimum_nanos == .Some(123i32) && ts.maximum_nanos == .Some(456i32)
+}
+
+test "proto_row_index_and_bloom_filter_roundtrip" {
+    let entries: Vec<RowIndexEntry> = Vec.new()
+    let pos0: Vec<u64> = Vec.new()
+    pos0.push(0u64)
+    pos0.push(128u64)
+    pos0.push(0u64)
+    let st0: ColumnStatistics = ColumnStatistics.empty(10_000u64, false)
+    st0.int_statistics = .Some(IntegerStatistics { minimum: .Some(1i64), maximum: .Some(10_000i64), sum: .Some(50_005_000i64) })
+    entries.push(RowIndexEntry { positions: move pos0, statistics: .Some(move st0) })
+    let ri: RowIndex = RowIndex { entries: move entries }
+    let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_row_index(ri, mut rb)
+    let dec_ri: RowIndex = decode_row_index(rb.view_of())?
+    assert dec_ri.entries.len() == 1u64
+    if dec_ri.entries.get_view(0u64) is .Some(e0) {
+        assert e0.positions.len() == 3u64 && e0.positions[1u64] == 128u64
+    } else {
+        assert false
+    }
+
+    let bfs: Vec<BloomFilter> = Vec.new()
+    let bs: Vec<u64> = Vec.new()
+    bs.push(0x0123_4567_89AB_CDEFu64)
+    bs.push(0xFEDC_BA98_7654_3210u64)
+    let utf8b: Vec<u8> = Vec.new()
+    utf8b.push(0xAAu8)
+    utf8b.push(0x55u8)
+    bfs.push(BloomFilter { num_hash_functions: 5u32, bitset: move bs, utf8_bitset: .Some(move utf8b) })
+    let bfi: BloomFilterIndex = BloomFilterIndex { bloom_filters: move bfs }
+    let bb: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bloom_filter_index(bfi, mut bb)
+    let dec_bf: BloomFilterIndex = decode_bloom_filter_index(bb.view_of())?
+    assert dec_bf.bloom_filters.len() == 1u64
+    if dec_bf.bloom_filters.get_view(0u64) is .Some(bf0) {
+        assert bf0.num_hash_functions == 5u32
+        assert bf0.bitset.len() == 2u64 && bf0.bitset[0u64] == 0x0123_4567_89AB_CDEFu64
+    } else {
+        assert false
+    }
+}
+
+test "compress_orc_chunk_header_vectors" {
+    // Exact vectors from orc-rust compression.rs::compression_header_roundtrip
+    let h1: CompressionChunkHeader = decode_chunk_header(0x0Bu8, 0x00u8, 0x00u8)
+    assert h1.is_original && h1.length == 5u32
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_chunk_header(h1, mut b1)?
+    assert b1.view_of()[0u64] == 0x0Bu8 && b1.view_of()[1u64] == 0x00u8 && b1.view_of()[2u64] == 0x00u8
+
+    let h2: CompressionChunkHeader = decode_chunk_header(0x40u8, 0x0Du8, 0x03u8)
+    assert !h2.is_original && h2.length == 100_000u32
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_chunk_header(h2, mut b2)?
+    assert b2.view_of()[0u64] == 0x40u8 && b2.view_of()[1u64] == 0x0Du8 && b2.view_of()[2u64] == 0x03u8
+
+    let h3: CompressionChunkHeader = decode_chunk_header(0xFFu8, 0xFFu8, 0xFFu8)
+    assert h3.is_original && h3.length == 8_388_607u32
+}
+
+test "compress_deflate_dynamic_huffman_zlib_vector" {
+    // Real RFC 1951 Dynamic Huffman (BTYPE=2) payload generated by Node.js zlib.deflateRawSync (level 9)
+    let dyn_raw: [u8; 96] = [
+        0xedu8, 0xcdu8, 0x41u8, 0x0au8, 0xc2u8, 0x40u8, 0x0cu8, 0x05u8,
+        0xd0u8, 0xabu8, 0xfcu8, 0x5eu8, 0xc1u8, 0xa5u8, 0xbbu8, 0xe2u8,
+        0x01u8, 0x84u8, 0xdeu8, 0x20u8, 0x66u8, 0xa2u8, 0x1du8, 0x98u8,
+        0x36u8, 0x21u8, 0xf9u8, 0x15u8, 0xbcu8, 0xbdu8, 0x78u8, 0x0cu8,
+        0xa1u8, 0xcbu8, 0xb7u8, 0x7au8, 0x73u8, 0x88u8, 0xaeu8, 0x86u8,
+        0xfbu8, 0x72u8, 0x83u8, 0xfau8, 0x38u8, 0xb6u8, 0x5du8, 0x12u8,
+        0x45u8, 0x4fu8, 0x79u8, 0x19u8, 0x9eu8, 0x9eu8, 0x9bu8, 0xf0u8,
+        0x8au8, 0x62u8, 0xf6u8, 0xf8u8, 0xd1u8, 0x69u8, 0x89u8, 0xf0u8,
+        0x62u8, 0x69u8, 0xf6u8, 0x20u8, 0x5au8, 0x57u8, 0x76u8, 0xdfu8,
+        0x25u8, 0x3fu8, 0xc8u8, 0x61u8, 0x78u8, 0x5fu8, 0xd0u8, 0x6cu8,
+        0x50u8, 0x10u8, 0x42u8, 0x5du8, 0xadu8, 0xe1u8, 0x21u8, 0x65u8,
+        0x13u8, 0xe6u8, 0xb3u8, 0x38u8, 0x8bu8, 0x7fu8, 0x2bu8, 0xbeu8,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    deflate_decompress_into(dyn_raw, mut out, 4096u64)?
+    assert out.len() == 792u64
+    let decoded: str = out.to_str()?
+    assert decoded.starts_with("Apache ORC columnar storage format: stripe footer")
+    assert decoded.ends_with("delta patched base! ")
+
+    // Also test RFC 1951 stored block (BTYPE=0)
+    let stored: [u8; 10] = [0x01u8, 0x05u8, 0x00u8, 0xFAu8, 0xFFu8, 0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8]
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    deflate_decompress_into(stored, mut out2, 64u64)?
+    assert out2.len() == 5u64
+    let decoded2: str = out2.to_str()?
+    assert decoded2 == "Hello"
+}
+
+test "compress_roundtrip_none_zlib_snappy_lz4_and_anti_zip_bomb" {
+    // Repetitive compressible payload + high-entropy tail across multiple chunks
+    let payload_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        payload_b.push_str("ORC_STRIPE_TELEMETRY_REGION_US_EAST_1_METRIC_0123456789;")
+        i += 1u64
+    }
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move payload_b)
+
+    // Test NONE, ZLIB, SNAPPY, LZ4 round-trips with 256-byte chunks
+    let kinds: [CompressionKind; 4] = [.None, .Zlib, .Snappy, .Lz4]
+    let ki: u64 = 0u64
+    while ki < 4u64 {
+        let kind: CompressionKind = kinds[ki]
+        let framed: Vec<u8> = compress_orc_stream(payload.view_of(), kind, 256u64)?
+        if kind != .None {
+            // Confirm compression actually shrunk the repetitive data
+            assert framed.len() < payload.len()
+        }
+        let back: Vec<u8> = decompress_orc_stream(framed.view_of(), kind, 65_536u64)?
+        assert back.len() == payload.len()
+        let j: u64 = 0u64
+        while j < payload.len() {
+            assert back[j] == payload[j]
+            j += 1u64
+        }
+
+        // Anti-zip-bomb check: tight max_decompressed_bytes must reject with LimitExceeded
+        let bombed: bool = try {
+            let _ = decompress_orc_stream(framed.view_of(), kind, 100u64)?
+            false
+        } catch {
+            OrcError.LimitExceeded { .. } => true,
+            _ => ?,
+        }
+        assert bombed
+        ki += 1u64
+    }
+
+    // Single incompressible byte must frame as Original(1): [0x03, 0x00, 0x00, b'x']
+    let one_b: [u8; 1] = [0x78u8]
+    let f_zlib: Vec<u8> = compress_orc_stream(one_b, .Zlib, 64u64)?
+    assert f_zlib.len() == 4u64 && f_zlib[0u64] == 3u8 && f_zlib[1u64] == 0u8 && f_zlib[2u64] == 0u8 && f_zlib[3u64] == 0x78u8
+
+    // Unsupported compression kinds must fail cleanly
+    let unsup_zstd: bool = try {
+        let _ = decompress_orc_stream(one_b, .Zstd, 1024u64)?
+        false
+    } catch {
+        OrcError.UnsupportedCompression { kind } => kind == 5u8,
+        _ => ?,
+    }
+    assert unsup_zstd
+}
+
+test "proto_skip_unknown_wire_types_and_unpacked_repeated" {
+    // Craft a PostScript containing unknown fields of wire types 0, 1, 2, 5 + unpacked repeated version [0, 11]
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    proto_write_uint64(mut b, 1u32, 80u64)
+    proto_write_uint32(mut b, 2u32, 0u32)
+    // Unpacked repeated version (two separate varint tags for field 4)
+    proto_write_uint32(mut b, 4u32, 0u32)
+    proto_write_uint32(mut b, 4u32, 11u32)
+    proto_write_uint64(mut b, 5u32, 0u64)
+    // Unknown fields: varint (99), fixed64 (100), len (101), fixed32 (102)
+    proto_write_uint64(mut b, 99u32, 999_999u64)
+    proto_write_fixed64(mut b, 100u32, 0xDEAD_BEEF_CAFE_BABEu64)
+    proto_write_str(mut b, 101u32, "unknown-extension-payload")
+    proto_write_tag(mut b, 102u32, WIRE_FIXED32)
+    b.push_u32_le(0x1234_5678u32)
+    proto_write_str(mut b, 8000u32, "ORC")
+
+    let ps: PostScriptView = decode_postscript_view(b.view_of())?
+    assert ps.footer_length == 80u64
+    assert ps.version_len == 2u8 && ps.version_major == 0u32 && ps.version_minor == 11u32
+    assert ps.has_magic_orc
+}
+
+test "compress_deflate_rle_overlap_and_multichunk" {
+    // 4096 identical bytes + alternating pattern -> exercises distance=1 and distance=2 LZ77 overlap
+    let raw_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5000u64)
+    let i: u64 = 0u64
+    while i < 2048u64 {
+        raw_b.push_byte(0x41u8)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 1000u64 {
+        raw_b.push_byte(0x58u8)
+        raw_b.push_byte(0x59u8)
+        j += 1u64
+    }
+    let framed: Vec<u8> = compress_orc_stream(raw_b.view_of(), .Zlib, 1024u64)?
+    assert framed.len() < 300u64
+    let back: Vec<u8> = decompress_orc_stream(framed.view_of(), .Zlib, 16_384u64)?
+    assert back.len() == raw_b.len()
+    let k: u64 = 0u64
+    while k < back.len() {
+        assert back[k] == raw_b.view_of()[k]
+        k += 1u64
+    }
+}
+
+test "compress_snappy_large_literals_and_overlap_copies" {
+    // High-entropy >300-byte literal block (triggers 2-byte literal length encoding) + repeated pattern
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s: u64 = 0x1234_5678u64
+    let i: u64 = 0u64
+    while i < 320u64 {
+        s = (s * 1_103_515_245u64 + 12_345u64) & 0x7FFF_FFFFu64
+        b.push_byte(((s >> 16u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let r: u64 = 0u64
+    while r < 400u64 {
+        b.push_byte(0x7Au8)
+        r += 1u64
+    }
+    let comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    snappy_compress_into(b.view_of(), mut comp)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    snappy_decompress_into(comp.view_of(), mut out, 4096u64)?
+    assert out.len() == b.len()
+    let k: u64 = 0u64
+    while k < b.len() {
+        assert out.view_of()[k] == b.view_of()[k]
+        k += 1u64
+    }
+}
+
+test "compress_lz4_long_literals_long_matches_and_overlap" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 300u64 {
+        b.push_byte(((i * 37u64 + 11u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 600u64 {
+        b.push_byte(0x33u8)
+        j += 1u64
+    }
+    b.push_str("TAIL5!")
+    let comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    lz4_compress_into(b.view_of(), mut comp)
+    assert comp.len() < b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    lz4_decompress_into(comp.view_of(), mut out, 4096u64)?
+    assert out.len() == b.len()
+    let k: u64 = 0u64
+    while k < b.len() {
+        assert out.view_of()[k] == b.view_of()[k]
+        k += 1u64
+    }
+}
+
+test "compress_corrupted_streams_fail_cleanly" {
+    let bad_deflate: [u8; 4] = [0x07u8, 0xFFu8, 0xFFu8, 0xFFu8] // invalid btype=3
+    let out1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d1: bool = try { deflate_decompress_into(bad_deflate, mut out1, 1024u64)?; false } catch { OrcError.InvalidCompressedData => true, _ => ? }
+    assert d1
+
+    let bad_snappy: [u8; 4] = [0x10u8, 0x05u8, 0x00u8, 0x00u8] // copy offset 0
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d2: bool = try { snappy_decompress_into(bad_snappy, mut out2, 1024u64)?; false } catch { OrcError.InvalidCompressedData => true, _ => ? }
+    assert d2
+
+    let bad_lz4: [u8; 4] = [0x10u8, 0x41u8, 0x00u8, 0x00u8] // match offset 0
+    let out3: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d3: bool = try { lz4_decompress_into(bad_lz4, mut out3, 1024u64)?; false } catch { OrcError.InvalidCompressedData => true, _ => ? }
+    assert d3
+}
