@@ -1,8 +1,18 @@
 # `orc_columnar` — Pure Blood Zero-Alloc Apache ORC v0/v1 Columnar File Format Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/orc-columnar@v0.1.0 --name orc_columnar` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/orc-columnar/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/orc-columnar/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/orc-columnar@v0.1.0 --name orc_columnar`
+> **Docs & Benchmarks:** [blood-libs.github.io/orc-columnar/](https://blood-libs.github.io/orc-columnar/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Compression & Integrity
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.729 ms | 1.065 ms | **Blood 1.46× faster** |
+| WASM32 `Oz` gz | 13.5 KiB | 762.6 KiB | -98% |
+| Native ELF / RSS | 182.0 KiB / 2148 KiB | 7636.5 KiB / 6576 KiB | -98% ELF |
+| LLVM Tests | 31/31 passed (1.02s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-dependency columnar reader, zero-allocation streaming decoder, and canonical writer for the **Apache ORC v0/v1** binary file format in pure **Blood `v0.0.26`**, inspired by `datafusion-contrib/orc-rust` (`orc-rust 0.9.0`) and the official [Apache ORC v1 specification](https://orc.apache.org/specification/ORCv1/).
 
