@@ -1,0 +1,29 @@
+# orc-columnar (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Apache ORC v0/v1 columnar file format codec: all 19 types, RLE v1/v2 (4 modes), pure DEFLATE/Snappy/LZ4, zero-alloc stripe decoders & OrcWriter
+
+- Version: v0.1.0
+- Package name: orc_columnar
+- Install: `blood pkg add github:Blood-Libs/orc-columnar@v0.1.0 --name orc_columnar`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Compression & Archives
+- Repository: https://github.com/Blood-Libs/orc-columnar
+- Docs: https://blood-libs.github.io/orc-columnar/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.729 ms vs Rust 1.065 ms (1.46x Rust/Blood)
+- WASM32: Blood 0.867 ms vs Rust 1.657 ms
+- Native ELF: Blood 182.0 KiB vs Rust 7636.5 KiB (-98%)
+- Peak RSS: Blood 2148 KiB vs Rust 6576 KiB (-67%)
+
+## Modules (8 source files, 10338 LOC, 135 pub fn)
+- `columns.blood` (825 LOC, 15 pub fn, 0 pub types)
+- `compress.blood` (1196 LOC, 10 pub fn, 1 pub types)
+- `error.blood` (348 LOC, 22 pub fn, 7 pub types)
+- `proto.blood` (1989 LOC, 56 pub fn, 35 pub types)
+- `reader.blood` (446 LOC, 0 pub fn, 2 pub types)
+- `rle.blood` (2409 LOC, 30 pub fn, 11 pub types)
+- `tail.blood` (482 LOC, 2 pub fn, 5 pub types)
+- `writer.blood` (1227 LOC, 0 pub fn, 4 pub types)
